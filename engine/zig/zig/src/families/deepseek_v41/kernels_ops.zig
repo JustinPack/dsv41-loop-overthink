@@ -463,6 +463,8 @@ pub const Functions = struct {
     ds_stage_rows: ?cuda.Function = null,
     /// glue.cu's device keyed choice (vsample.choose; the sampled rounds' device start); optional
     vs_choose: ?cuda.Function = null,
+    /// glue.cu's overthinking penalty (TF_OVERTHINK_LAMBDA); optional, null in a fatbin built before it
+    overthink: ?cuda.Function = null,
     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
 
     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
@@ -524,6 +526,7 @@ pub const Functions = struct {
         f.ds_accept_rows = m_glue.function(glue.ds_accept_rows_sym) catch null;
         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+        f.overthink = m_glue.function(glue.overthink_sym) catch null;
         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
         return f;
     }
@@ -652,6 +655,8 @@ pub const glue = struct {
     pub const pick_merge_sym: [:0]const u8 = "_ZN10dsv41_glue17pick_merge_kernelEPKdiiPKxxPx";
     /// the most rows pick_merge takes (one block)
     pub const pick_max_rows = 1024;
+    /// the overthinking penalty (overthink.zig, TF_OVERTHINK_LAMBDA); optional, as ds_cands
+    pub const overthink_sym: [:0]const u8 = "tf_dsv41_overthink_penalty_f32";
 
     fn grid(n: u64) usize {
         return @intCast(@max(1, @min((n + 255) / 256, 4096)));

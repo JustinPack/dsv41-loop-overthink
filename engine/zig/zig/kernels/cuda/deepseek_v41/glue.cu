@@ -440,3 +440,16 @@ __global__ void __launch_bounds__(VS_NT) vs_choose_kernel(const float* __restric
 }
 
 }  // namespace dsv41_glue
+
+// arXiv:2606.00206 overthinking penalty: subtract lambda from the marker columns of every row of this rank's
+// "w.logits" slice. One thread a (row, marker) pair; a marker outside this rank's [vocab_lo, vocab_hi) slice is
+// skipped (TP=1: the whole vocabulary; TP=2: this rank's half).
+extern "C" __global__ void __launch_bounds__(256) tf_dsv41_overthink_penalty_f32(
+    float* __restrict__ logits, const unsigned int* __restrict__ ids, unsigned int K, unsigned int V_slice,
+    unsigned int vocab_lo, unsigned int vocab_hi, unsigned int n_rows, float lambda_val) {
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_rows * K) return;
+    const unsigned int row = idx / K;
+    const unsigned int tok = ids[idx % K];
+    if (tok >= vocab_lo && tok < vocab_hi) logits[(size_t)row * V_slice + (tok - vocab_lo)] -= lambda_val;
+}

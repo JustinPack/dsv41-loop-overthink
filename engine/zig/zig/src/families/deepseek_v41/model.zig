@@ -42,6 +42,7 @@ const slots_mod = @import("slots.zig");
 const batch = @import("batch.zig");
 const samp = @import("sampling_gpu.zig");
 const grammar_gpu = @import("grammar_gpu.zig");
+const overthink = @import("overthink.zig");
 const dspark_rows = @import("dspark_rows.zig");
 const dspark_slots = @import("dspark_slots.zig");
 const l2pf_mod = @import("l2pf.zig");
@@ -130,6 +131,8 @@ pub const Model = struct {
     l2pf: ?*l2pf_mod.L2pf = null,
     /// structured output, every rank with TF_DSV41_GRAMMAR=1 (grammar_gpu.zig: the masks and the followers' matchers)
     grammar: ?*grammar_gpu.Masks = null,
+    /// overthinking penalty, every rank with TF_OVERTHINK_LAMBDA > 0 (overthink.zig: the marker ids and the hook)
+    overthink: ?*overthink.Penalty = null,
 
     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
     pub fn draftPass(m: *Model) ?iface.Pass {
@@ -158,6 +161,7 @@ pub const Model = struct {
         m.slot_pass = null;
         m.sampler = null;
         m.grammar = null;
+        m.overthink = null;
         m.arena = std.heap.ArenaAllocator.init(gpa);
         errdefer m.arena.deinit();
         const a = m.arena.allocator();
@@ -403,6 +407,8 @@ pub const Model = struct {
             const tok_dir = if (std.c.getenv("TF_DSV41_GRAMMAR_TOKENIZER")) |d| std.mem.span(d) else pack_dir;
             m.grammar = try grammar_gpu.Masks.init(gpa, io, &m.f, tok_dir, m.slots, 64);
         }
+        // TF_OVERTHINK_LAMBDA > 0: the arXiv:2606.00206 marker penalty on "w.logits" before every pick
+        m.overthink = try overthink.Penalty.init(gpa, &m.f);
         try m.driver.check(m.driver.api.cuCtxSynchronize(), "cuCtxSynchronize");
         tr.step("end", cuda.usage(false));
         tr.trim();
@@ -463,6 +469,7 @@ pub const Model = struct {
         if (m.sampler) |x| x.deinit();
         vision_rows.close(&m.f);
         if (m.grammar) |x| x.deinit();
+        if (m.overthink) |x| x.deinit();
         if (m.sessions) |x| x.deinit();
         if (m.f.kv) |k| k.deinit();
         m.f.deinit();

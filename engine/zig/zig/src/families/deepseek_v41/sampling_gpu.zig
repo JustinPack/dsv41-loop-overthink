@@ -97,6 +97,7 @@ pub const GpuSampler = struct {
     fn runSegments(x: *GpuSampler, segs: []const pipe.Pipe.Seg, pos0: []const ?u64) !void {
         const f = x.f;
         const lg = f.runner.addressOf("w.logits") orelse return error.Unbound;
+        if (f.overthink) |ot| for (segs) |sg| try ot.apply(ot.ptr, sg.row0, sg.n);
         if (f.grammar) |g| for (segs) |sg| try g.apply(g.ptr, sg.row0, sg.n);
         x.cur = null; // the single call's hook stays off: the segments' own below
         x.seg_pos0 = pos0;
@@ -223,6 +224,7 @@ pub const GpuSampler = struct {
         const f = x.f;
         const V: u64 = f.cfg.vocab / f.comm.world();
         const lg = (f.runner.addressOf("w.logits") orelse return error.Unbound) + 4 * V * row0;
+        if (f.overthink) |ot| try ot.apply(ot.ptr, row0, n);
         if (f.grammar) |g| try g.apply(g.ptr, row0, n);
         x.cur = .{ .row0 = row0, .s = s, .pos0 = pos0 };
         defer x.cur = null;

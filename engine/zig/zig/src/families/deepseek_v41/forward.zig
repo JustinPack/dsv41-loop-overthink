@@ -143,6 +143,8 @@ pub const Forward = struct {
     /// structured output (grammar_gpu.zig, TF_DSV41_GRAMMAR=1): staged grammar masks applied to "w.logits" before a
     /// pick reads them; a follower runs rank 0's op_grammar messages
     grammar: ?Grammar = null,
+    /// overthinking penalty (overthink.zig, TF_OVERTHINK_LAMBDA): applied to "w.logits" rows before a pick reads them
+    overthink: ?Overthink = null,
     /// TF_DSV41_CALIB=measure (calib_gpu.zig): a follower's clock at each op_calib_mark (after a device sync), until the
     /// leader's op_calib_gather pairs them up into this rank's samples
     calib_marks: std.ArrayList(u64) = .empty,
@@ -322,6 +324,7 @@ pub const Forward = struct {
         const pairs: []f64 = @alignCast(std.mem.bytesAsSlice(f64, hb[lb..need]));
         const dev = f.pick_dev.?;
         const logits = r.addressOf("w.logits") orelse return error.Unbound;
+        if (f.overthink) |ot| try ot.apply(ot.ptr, 0, @intCast(n));
         if (f.grammar) |g| try g.apply(g.ptr, 0, @intCast(n));
         if (f.greedy_gpu == null) f.greedy_gpu = if (std.c.getenv("TF_DSV41_GREEDY_GPU")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         if (f.greedy_gpu.? and V <= 1 << 16) {
@@ -555,6 +558,13 @@ pub const Forward = struct {
     pub const Grammar = struct {
         ptr: *anyopaque,
         follow: *const fn (ptr: *anyopaque, msg: []const i64) anyerror!void,
+        apply: *const fn (ptr: *anyopaque, row0: u32, n: u32) anyerror!void,
+    };
+
+    /// Overthinking penalty's side of the forward (overthink.zig): `apply` before a pick reads "w.logits" rows
+    /// [row0, row0 + n) (every rank, in the same order).
+    pub const Overthink = struct {
+        ptr: *anyopaque,
         apply: *const fn (ptr: *anyopaque, row0: u32, n: u32) anyerror!void,
     };
 
