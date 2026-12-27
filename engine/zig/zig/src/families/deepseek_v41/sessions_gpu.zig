@@ -167,6 +167,20 @@ pub const Sessions = struct {
                 try list.append(na, .{ .role = role, .len = len });
                 s.bounded_bytes += len;
             }
+            if (f.loop) |lp| if (L >= lp.core_start and L < lp.core_end) {
+                for (1..lp.cfg.depth) |p| {
+                    for ([_][]const u8{ "swa.v", "swa.s" }) |part| {
+                        const role = try std.fmt.allocPrint(na, "s.L{d}.p{d}.{s}", .{ L, p, part });
+                        const size = plan.sizes.get(role) orelse continue;
+                        if (f.runner.addressOf(role) == null) return error.Unbound;
+                        const stacked = shape.slots > 1 and rowmode.isRing(role);
+                        if (stacked and size % shape.slots != 0) return error.Unbound;
+                        const len = if (stacked) size / shape.slots else size;
+                        try list.append(na, .{ .role = role, .len = len });
+                        s.bounded_bytes += len;
+                    }
+                }
+            };
         }
         // CED replay: the stash ring (planned in replay mode only; one ring: a prompt's prefill runs on one slot alone)
         for (ced.roles) |role| if (plan.sizes.get(role)) |len| {

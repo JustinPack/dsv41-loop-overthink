@@ -667,7 +667,7 @@ pub const Emitter = struct {
         const rows: i64 = if (ratio == 0) 2 * @as(i64, e.cfg.window) else @divFloor(e.o.limit, ratio) + 1;
         const kind = if (ratio == 0) "swa" else "comp";
         if (ratio == 0 and e.pass > 0)
-            return .{ try e.buf("s.L{d}.swa.p{d}.v", .{ L, e.pass }, .u8, &.{ rows, 576 }), try e.buf("s.L{d}.swa.p{d}.s", .{ L, e.pass }, .u8, &.{ rows, 8 }) };
+            return .{ try e.buf("s.L{d}.p{d}.swa.v", .{ L, e.pass }, .u8, &.{ rows, 576 }), try e.buf("s.L{d}.p{d}.swa.s", .{ L, e.pass }, .u8, &.{ rows, 8 }) };
         return .{ try e.buf("s.L{d}.{s}.v", .{ L, kind }, .u8, &.{ rows, 576 }), try e.buf("s.L{d}.{s}.s", .{ L, kind }, .u8, &.{ rows, 8 }) };
     }
 
@@ -1225,10 +1225,17 @@ pub const Emitter = struct {
         try e.glue("positions", &.{ try e.pos(), try e.buf("w.pos64", .{}, .i64, &.{e.n}), try e.buf("w.lo", .{}, .i32, &.{e.n}) });
         try e.glue("embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, e.cfg.hidden }) });
         const lp = e.o.loop;
-        if (lp == null or lp.?.core_start >= layers.len or lp.?.core_end > layers.len or lp.?.core_start >= lp.?.core_end) {
+        const cs_idx = if (lp) |l| std.mem.indexOfScalar(u32, layers, @intCast(l.core_start)) else null;
+        const ce_idx = if (lp) |l| (if (l.core_end == e.cfg.layers and layers.len > 0 and layers[layers.len - 1] + 1 == l.core_end) @as(?usize, layers.len) else if (std.mem.indexOfScalar(u32, layers, @intCast(l.core_end))) |idx| idx else null) else null;
+        if (lp == null or cs_idx == null or ce_idx == null or cs_idx.? >= ce_idx.?) {
             for (layers, 0..) |L, i| try e.layer(L, i == 0, false, if (i + 1 < layers.len) layers[i + 1] else null);
         } else {
             const l = lp.?;
+            const c0_idx = cs_idx.?;
+            const c1_idx = ce_idx.?;
+            const prelude = layers[0..c0_idx];
+            const core = layers[c0_idx..c1_idx];
+            const coda = layers[c1_idx..];
             const n = e.n;
             const hc: i64 = e.cfg.hc_mult;
             const D: i64 = e.cfg.hidden;
@@ -1236,8 +1243,8 @@ pub const Emitter = struct {
             const anchor_h = try e.buf("w.loop.anchor_h", .{}, .bf16, &.{ n, hcD });
             const anchor_pre = try e.buf("w.loop.anchor_pre", .{}, .f32, &.{ n, hc });
             // prelude [0, core_start), stock
-            for (layers[0..l.core_start], 0..) |L, i| {
-                const nx = if (i + 1 < l.core_start) layers[i + 1] else layers[l.core_start];
+            for (prelude, 0..) |L, i| {
+                const nx = if (i + 1 < prelude.len) prelude[i + 1] else core[0];
                 try e.layer(L, i == 0, false, nx);
             }
             // save anchor_h and anchor_pre at core entry
@@ -1255,10 +1262,9 @@ pub const Emitter = struct {
                 }
                 e.pass = @intCast(p);
                 const lora_on = p >= 1 or l.control;
-                const core = layers[l.core_start..l.core_end];
                 for (core, 0..) |L, j| {
-                    const nx = if (j + 1 < core.len) core[j + 1] else if (p + 1 < l.cfg.depth) layers[l.core_start] else layers[l.core_end];
-                    try e.layer(L, l.core_start == 0 and p == 0 and j == 0, lora_on, nx);
+                    const nx = if (j + 1 < core.len) core[j + 1] else if (p + 1 < l.cfg.depth) core[0] else if (coda.len > 0) coda[0] else null;
+                    try e.layer(L, prelude.len == 0 and p == 0 and j == 0, lora_on, nx);
                 }
                 if (l.cfg.omega != 0.0) {
                     if (l.cfg.cd_ref == .first and p == 0)
@@ -1277,7 +1283,6 @@ pub const Emitter = struct {
                 e.cur = 1 - e.cur;
             }
             // coda [core_end, layers.len) with coda LoRA
-            const coda = layers[l.core_end..];
             for (coda, 0..) |L, i| {
                 const nx = if (i + 1 < coda.len) coda[i + 1] else null;
                 try e.layer(L, false, l.codaLoraActiveForLayer(L), nx);

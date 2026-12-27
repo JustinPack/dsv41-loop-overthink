@@ -506,7 +506,7 @@ const Seg = struct {
     fn slotRing(e: *E, L: u32) ![2]Arg {
         const r = 2 * @as(i64, e.cfg.window);
         if (e.pass > 0)
-            return .{ try e.buf("s.L{d}.swa.p{d}.v", .{ L, e.pass }, .u8, &.{ r, 576 }), try e.buf("s.L{d}.swa.p{d}.s", .{ L, e.pass }, .u8, &.{ r, 8 }) };
+            return .{ try e.buf("s.L{d}.p{d}.swa.v", .{ L, e.pass }, .u8, &.{ r, 576 }), try e.buf("s.L{d}.p{d}.swa.s", .{ L, e.pass }, .u8, &.{ r, 8 }) };
         return .{ try e.buf("s.L{d}.swa.v", .{L}, .u8, &.{ r, 576 }), try e.buf("s.L{d}.swa.s", .{L}, .u8, &.{ r, 8 }) };
     }
 
@@ -1388,19 +1388,26 @@ const Seg = struct {
             try e.glue("embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) });
         }
         const lp = e.o.loop;
-        if (lp == null or s.part != .whole or s.multi != null or lp.?.core_start >= layers.len or lp.?.core_end > layers.len or lp.?.core_start >= lp.?.core_end) {
+        const cs_idx = if (lp) |l| std.mem.indexOfScalar(u32, layers, @intCast(l.core_start)) else null;
+        const ce_idx = if (lp) |l| (if (l.core_end == e.cfg.layers and layers.len > 0 and layers[layers.len - 1] + 1 == l.core_end) @as(?usize, layers.len) else if (std.mem.indexOfScalar(u32, layers, @intCast(l.core_end))) |idx| idx else null) else null;
+        if (lp == null or (s.part != .whole and s.part != .decoder) or s.multi != null or cs_idx == null or ce_idx == null or cs_idx.? >= ce_idx.?) {
             for (layers, 0..) |L, i| {
                 const nx = if (i + 1 < layers.len) layers[i + 1] else null;
                 try s.layer(L, i == 0, false, nx);
             }
         } else {
             const l = lp.?;
+            const c0_idx = cs_idx.?;
+            const c1_idx = ce_idx.?;
+            const prelude = layers[0..c0_idx];
+            const core_layers = layers[c0_idx..c1_idx];
+            const coda = layers[c1_idx..];
             const hc: i64 = e.cfg.hc_mult;
             const hcD = hc * D;
             const anchor_h = try e.buf("w.loop.anchor_h", .{}, .bf16, &.{ n, hcD });
             const anchor_pre = try e.buf("w.loop.anchor_pre", .{}, .f32, &.{ n, hc });
-            for (layers[0..l.core_start], 0..) |L, i| {
-                const nx = if (i + 1 < l.core_start) layers[i + 1] else layers[l.core_start];
+            for (prelude, 0..) |L, i| {
+                const nx = if (i + 1 < prelude.len) prelude[i + 1] else core_layers[0];
                 try s.layer(L, i == 0, false, nx);
             }
             const c0 = try Seg.coefs(e, e.coef);
@@ -1418,10 +1425,9 @@ const Seg = struct {
                 }
                 e.pass = @intCast(p);
                 const lora_on = p >= 1 or l.control;
-                const core_layers = layers[l.core_start..l.core_end];
                 for (core_layers, 0..) |L, j| {
-                    const nx = if (j + 1 < core_layers.len) core_layers[j + 1] else if (p + 1 < l.cfg.depth) layers[l.core_start] else layers[l.core_end];
-                    try s.layer(L, l.core_start == 0 and p == 0 and j == 0, lora_on, nx);
+                    const nx = if (j + 1 < core_layers.len) core_layers[j + 1] else if (p + 1 < l.cfg.depth) core_layers[0] else if (coda.len > 0) coda[0] else null;
+                    try s.layer(L, prelude.len == 0 and p == 0 and j == 0, lora_on, nx);
                 }
                 if (l.cfg.omega != 0.0) {
                     if (l.cfg.cd_ref == .first and p == 0)
@@ -1439,7 +1445,6 @@ const Seg = struct {
                 try e.glue("loop_cd", &.{ try e.streams(), ref, try e.spare() });
                 e.cur = 1 - e.cur;
             }
-            const coda = layers[l.core_end..];
             for (coda, 0..) |L, i| {
                 const nx = if (i + 1 < coda.len) coda[i + 1] else null;
                 try s.layer(L, false, l.codaLoraActiveForLayer(L), nx);

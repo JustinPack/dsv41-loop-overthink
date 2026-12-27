@@ -118,7 +118,7 @@ map_host_path() {
     esac
 }
 
-for path_var in TF_DSV41_PREPARED TF_DSV41_SESSION_DISK TENSORFOLD_REQUEST_LOG TF_DSV41_PF_DENSE_TABLE TF_DSV41_CALIB_DIR TF_DSV41_PROFILE TF_DSV41_PHASES_OUT; do
+for path_var in TF_DSV41_PREPARED TF_DSV41_SESSION_DISK TENSORFOLD_REQUEST_LOG TF_DSV41_PF_DENSE_TABLE TF_DSV41_CALIB_DIR TF_DSV41_PROFILE TF_DSV41_PHASES_OUT TF_DS_LOOP_DIR; do
     if [[ -n "${!path_var:-}" ]]; then
         mapped=$(map_host_path "${!path_var}" "$path_var") || exit 2
         printf -v "$path_var" '%s' "$mapped"
