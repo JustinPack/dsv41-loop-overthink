@@ -48,33 +48,56 @@ hesitation/backtracking markers resolved against the DeepSeek-V4.1-Flash-1214 BP
 - `zig ast-check` on all modified files: clean.
 - `zig build test-dsv41`: exit 0.
 
-## 2. Looped reasoning (reference patches, not applied)
+## 2. Looped reasoning (0069 ported to the emitter architecture)
 
-The seven loop patches from `Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks` are
-copied to `patches-loop/` (see `patches-loop/README.md`).
+Patch `0069` (recurrent-depth core + LoopCD-Hidden + LoRA hooks) is ported to
+the `block.zig` / `forward.zig` emitter architecture. The remaining loop patches
+(`0070`–`0075`) are stored in `patches-loop/` for reference.
 
-They target the older `dsv41` engine layout (`zig/src/families/dsv41/...`,
-`zig/kernels/cuda/dsv41_ops.cu`), whereas this fork uses the newer
-`deepseek_v41` layout (`engine/zig/zig/src/families/deepseek_v41/...`). They do
-not apply cleanly and require porting to the emitter/forward architecture.
+### Files
 
-### Porting map
-
-| Loop patch target | This fork's equivalent |
+| File | Change |
 |---|---|
-| `zig/src/families/dsv41/loop.zig` | new `engine/zig/zig/src/families/deepseek_v41/loop.zig` |
-| `round.zig` (attention/ffn hooks) | `block.zig` emitter (`attention`, `moe`, `window`) + `forward.zig` |
-| `weights.zig` | `load.zig` |
-| `prompt.zig` | `block.zig` / `forward_prefill.zig` |
-| `ops.zig` | `kernels_ops.zig` / `glue.cu` |
-| `model.zig` | `model.zig` (open/close/snapshot) |
-| `dsv41_ops.cu` | `glue.cu` / `kernels_ops.zig` |
+| `engine/zig/zig/src/families/deepseek_v41/loop.zig` | New: `State`, `EnvConfig`, entry/LoRA weight loading (TP-sharded), `applyEntry`, `applyLoopCd`, LoRA helpers |
+| `engine/zig/zig/kernels/cuda/deepseek_v41/glue.cu` | 9 loop kernels (`tf_dsv41_loop_*`) |
+| `engine/zig/zig/src/families/deepseek_v41/block.zig` | `Emitter.pass`, per-pass SWA ring roles, `window()` loop flow, LoRA hooks in `attention` |
+| `engine/zig/zig/src/families/deepseek_v41/block_moe.zig` | `moe(e, L, lora_on)`, shared-expert unfused LoRA path |
+| `engine/zig/zig/src/families/deepseek_v41/forward.zig` | `loop` field + `loopGlue` handlers |
+| `engine/zig/zig/src/families/deepseek_v41/kernels_ops.zig` | Loop kernel handles + launchers |
+| `engine/zig/zig/src/families/deepseek_v41/model.zig` | Open/deinit `loop.State`, set `f.loop` / `f.opts.loop` |
+| `engine/zig/zig/src/families/deepseek_v41/vision_blas.zig` | `sgemm` (fp32 row-major cuBLAS) |
 
-### Runtime switches (once ported)
+### Flow
+
+1. Prelude layers `[0, core_start)` run stock.
+2. `anchor_h` and `anchor_pre` are saved at core entry.
+3. Core layers `[core_start, core_end)` run `T` passes; pass 0 uses the base
+   SWA ring, pass > 0 uses per-pass rings (`s.L<i>.swa.p<p>.v/s`).
+4. Pass > 0 applies the entry adapter (`WorkspaceEntry`) and restores `anchor_pre`.
+5. LoRA hooks apply on core layers for pass >= 1 and on coda layers.
+6. LoopCD-Hidden applies before coda when `omega != 0`.
+7. Coda layers `[core_end, layers)` run with coda LoRA.
+
+### Runtime switches
 
 - `TF_DS_LOOP=2` (R5-A) / `3` (v4.1@60)
 - `TF_DS_LOOP_DIR=<adapter dir>`
-- `TF_DS_LOOP_MODE=effort_think|effort_any`
 - `TF_DS_LOOP_CD_OMEGA=<f32>` (0.15 calibrated for EXL3)
 - `TF_DS_LOOP_CD_REF=prev|first`
 - `TF_DS_LOOP_ZERO=1`, `TF_DS_LOOP_REPLAY=1`
+
+### Verification
+
+- `zig ast-check` on all modified files: clean.
+- `zig build test-dsv41`: exit 0.
+- Full host `zig build`: exit 0.
+- `nvcc -fatbin` on `glue.cu` (sm_121): exit 0; all `tf_dsv41_loop_*` symbols present.
+
+### Notes / limitations
+
+- Ported for decode windows (`block.zig`); prefill (`block_prefill.zig`) and
+  DSpark (`dspark_emit.zig`) do not yet have loop hooks.
+- `wo_b` LoRA accumulates into bf16 `L.part` (the fresh emitter's dtype) rather
+  than the old f32 `rd.pa`.
+- Per-pass SWA rings are persistent emitter roles; no snapshot/session changes
+  were made (the fresh tree does not snapshot SWA rings in `keep`).

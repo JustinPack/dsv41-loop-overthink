@@ -452,7 +452,7 @@ const Ds = struct {
             try d.attention(L);
             try e.glue("exchange_f32", &.{ try e.buf("L.part", .{}, .f32, &.{ n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, n, D }) });
             try d.site(L, "hc_ffn", "attn");
-            try moe.moe(e, L);
+            try moe.moe(e, L, false);
             try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) });
         }
         try d.final();

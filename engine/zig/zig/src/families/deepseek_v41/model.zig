@@ -43,6 +43,7 @@ const batch = @import("batch.zig");
 const samp = @import("sampling_gpu.zig");
 const grammar_gpu = @import("grammar_gpu.zig");
 const overthink = @import("overthink.zig");
+const loop_mod = @import("loop.zig");
 const dspark_rows = @import("dspark_rows.zig");
 const dspark_slots = @import("dspark_slots.zig");
 const l2pf_mod = @import("l2pf.zig");
@@ -133,6 +134,8 @@ pub const Model = struct {
     grammar: ?*grammar_gpu.Masks = null,
     /// overthinking penalty, every rank with TF_OVERTHINK_LAMBDA > 0 (overthink.zig: the marker ids and the hook)
     overthink: ?*overthink.Penalty = null,
+    /// recurrent-depth loop adapter, every rank with TF_DS_LOOP > 1 (loop.zig)
+    loop: ?*loop_mod.State = null,
 
     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
     pub fn draftPass(m: *Model) ?iface.Pass {
@@ -162,6 +165,7 @@ pub const Model = struct {
         m.sampler = null;
         m.grammar = null;
         m.overthink = null;
+        m.loop = null;
         m.arena = std.heap.ArenaAllocator.init(gpa);
         errdefer m.arena.deinit();
         const a = m.arena.allocator();
@@ -266,6 +270,10 @@ pub const Model = struct {
         const r1 = @import("prod_knobs.zig").r1(&@import("prod_knobs.zig").env);
         m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .expert_topp = topp, .r1 = r1, .taps = o.drafts }, &m.runner, comm);
         m.f.layers = backbone;
+        // TF_DS_LOOP > 1: the recurrent-depth loop adapter (loop.zig); off: null, stock
+        m.loop = try loop_mod.State.open(gpa, io, &m.f);
+        m.f.loop = m.loop;
+        m.f.opts.loop = m.loop;
         // the rope tables cover the limit + a prefill segment (dsv41_rope_tables.py --rows: the assets' rope.bin)
         if (try contextEnv()) |c| {
             m.f.opts.limit = c;
@@ -470,6 +478,7 @@ pub const Model = struct {
         vision_rows.close(&m.f);
         if (m.grammar) |x| x.deinit();
         if (m.overthink) |x| x.deinit();
+        if (m.loop) |x| x.deinit();
         if (m.sessions) |x| x.deinit();
         if (m.f.kv) |k| k.deinit();
         m.f.deinit();

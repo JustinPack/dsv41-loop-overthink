@@ -26,6 +26,7 @@ const greedy_host = @import("greedy.zig");
 const ph = @import("phases.zig");
 const hs = @import("host_stage.zig");
 const ced = @import("ced.zig");
+const loop_mod = @import("loop.zig");
 
 pub const Error = error{ GlueNotBuilt, BadWindow };
 
@@ -145,6 +146,8 @@ pub const Forward = struct {
     grammar: ?Grammar = null,
     /// overthinking penalty (overthink.zig, TF_OVERTHINK_LAMBDA): applied to "w.logits" rows before a pick reads them
     overthink: ?Overthink = null,
+    /// recurrent-depth loop adapter (loop.zig, TF_DS_LOOP); owned by model.zig
+    loop: ?*loop_mod.State = null,
     /// TF_DSV41_CALIB=measure (calib_gpu.zig): a follower's clock at each op_calib_mark (after a device sync), until the
     /// leader's op_calib_gather pairs them up into this rank's samples
     calib_marks: std.ArrayList(u64) = .empty,
@@ -1022,6 +1025,121 @@ pub const Forward = struct {
             var sha: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(host, &sha, .{});
             return map.put(f.gpa, @intCast(c.args[1].arg.i), std.fmt.bytesToHex(sha, .lower));
+        }
+        if (std.mem.startsWith(u8, step, "loop_")) return loopGlue(f, r, c, step);
+        return glueMissing(step);
+    }
+
+    /// The recurrent-depth loop's glue (loop.zig, TF_DS_LOOP): anchor save/restore, entry, LoopCD, LoRA, shared expert.
+    fn loopGlue(f: *Forward, r: *run.Runner, c: *const calls.Call, step: []const u8) !void {
+        const lp = f.loop orelse return glueMissing("loop (TF_DS_LOOP off)");
+        const k = r.kernels.others(r.stream);
+        const s = r.stream.handle;
+        if (std.mem.eql(u8, step, "loop_anchor")) {
+            const streams = try r.tensorAddr(c.args[0].arg.t);
+            const anchor_h = try r.tensorAddr(c.args[1].arg.t);
+            const pre = try r.tensorAddr(c.args[2].arg.t);
+            const anchor_pre = try r.tensorAddr(c.args[3].arg.t);
+            const rows: usize = @intCast(c.args[1].arg.t.shape[0]);
+            const hcD: usize = @as(usize, f.cfg.hc_mult) * f.cfg.hidden;
+            try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(anchor_h, streams, rows * hcD * 2, s), "cuMemcpyDtoDAsync");
+            try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(anchor_pre, pre, rows * f.cfg.hc_mult * 4, s), "cuMemcpyDtoDAsync");
+            return;
+        }
+        if (std.mem.eql(u8, step, "loop_entry")) {
+            const anchor_h = try r.tensorAddr(c.args[0].arg.t);
+            const s_curr = try r.tensorAddr(c.args[1].arg.t);
+            const out_h = try r.tensorAddr(c.args[2].arg.t);
+            const pair = try r.tensorAddr(c.args[3].arg.t);
+            const shat = try r.tensorAddr(c.args[4].arg.t);
+            const mid = try r.tensorAddr(c.args[5].arg.t);
+            const delta = try r.tensorAddr(c.args[6].arg.t);
+            const pass: usize = @intCast(c.args[7].arg.i);
+            const rows: usize = @intCast(c.args[0].arg.t.shape[0]);
+            return lp.applyEntry(f, pass, anchor_h, s_curr, out_h, rows, pair, shat, mid, delta);
+        }
+        if (std.mem.eql(u8, step, "loop_restore_pre")) {
+            const anchor_pre = try r.tensorAddr(c.args[0].arg.t);
+            const pre = try r.tensorAddr(c.args[1].arg.t);
+            const rows: usize = @intCast(c.args[1].arg.t.shape[0]);
+            try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(pre, anchor_pre, rows * f.cfg.hc_mult * 4, s), "cuMemcpyDtoDAsync");
+            return;
+        }
+        if (std.mem.eql(u8, step, "loop_save_s")) {
+            const streams = try r.tensorAddr(c.args[0].arg.t);
+            const dst = try r.tensorAddr(c.args[1].arg.t);
+            const rows: usize = @intCast(c.args[1].arg.t.shape[0]);
+            const hcD: usize = @as(usize, f.cfg.hc_mult) * f.cfg.hidden;
+            try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(dst, streams, rows * hcD * 2, s), "cuMemcpyDtoDAsync");
+            return;
+        }
+        if (std.mem.eql(u8, step, "loop_cd")) {
+            const final_h = try r.tensorAddr(c.args[0].arg.t);
+            const ref_h = try r.tensorAddr(c.args[1].arg.t);
+            const out_h = try r.tensorAddr(c.args[2].arg.t);
+            const rows: usize = @intCast(c.args[0].arg.t.shape[0]);
+            return lp.applyLoopCd(f, final_h, ref_h, out_h, rows);
+        }
+        if (std.mem.eql(u8, step, "loop_lora") or std.mem.eql(u8, step, "loop_lora_f32")) {
+            const x = try r.tensorAddr(c.args[0].arg.t);
+            const dst = try r.tensorAddr(c.args[1].arg.t);
+            const xf = try r.tensorAddr(c.args[2].arg.t);
+            const mid = try r.tensorAddr(c.args[3].arg.t);
+            const li: usize = @intCast(c.args[if (std.mem.eql(u8, step, "loop_lora")) 5 else 4].arg.i);
+            const kind: loop_mod.LoraKind = @enumFromInt(c.args[if (std.mem.eql(u8, step, "loop_lora")) 6 else 5].arg.i);
+            const rows: usize = @intCast(c.args[0].arg.t.shape[0]);
+            const ll = lp.layers[li] orelse return;
+            if (std.mem.eql(u8, step, "loop_lora")) {
+                const delta = try r.tensorAddr(c.args[4].arg.t);
+                switch (kind) {
+                    .wq_a => if (ll.wq_a) |p| try lp.applyLoraBf16(f, x, f.cfg.hidden, dst, f.cfg.q_lora, p, rows, xf, mid, delta),
+                    .wkv => if (ll.wkv) |p| try lp.applyLoraBf16(f, x, f.cfg.hidden, dst, f.cfg.head_dim, p, rows, xf, mid, delta),
+                    .wq_b => if (ll.wq_b) |p| try lp.applyLoraBf16(f, x, f.cfg.q_lora, dst, p.out_dim, p, rows, xf, mid, delta),
+                    .wo_a => {
+                        const groups = ll.wo_a_groups;
+                        const heads_local = f.cfg.heads / f.comm.world();
+                        const gk = heads_local * f.cfg.head_dim / groups;
+                        const o_ld = heads_local * f.cfg.head_dim;
+                        const u_ld = groups * f.cfg.o_lora;
+                        for (0..groups) |gi| {
+                            const p = ll.wo_a[gi] orelse continue;
+                            try lp.applyLoraBf16(f, x + gi * gk * 2, o_ld, dst + gi * f.cfg.o_lora * 2, u_ld, p, rows, xf, mid, delta);
+                        }
+                    },
+                    .wo_b => if (ll.wo_b) |p| try lp.applyLoraBf16(f, x, p.in_dim, dst, f.cfg.hidden, p, rows, xf, mid, delta),
+                    .w1 => if (ll.w1) |p| try lp.applyLoraBf16(f, x, f.cfg.hidden, dst, p.out_dim, p, rows, xf, mid, delta),
+                    .w3 => if (ll.w3) |p| try lp.applyLoraBf16(f, x, f.cfg.hidden, dst, p.out_dim, p, rows, xf, mid, delta),
+                    .w2 => if (ll.w2) |p| try lp.applyLoraBf16(f, x, p.in_dim, dst, f.cfg.hidden, p, rows, xf, mid, delta),
+                }
+            } else {
+                if (kind == .w2) if (ll.w2) |p| try lp.applyLoraF32Accum(f, x, p.in_dim, dst, p, rows, xf, mid);
+            }
+            return;
+        }
+        if (std.mem.eql(u8, step, "loop_swiglu")) {
+            const gate = try r.tensorAddr(c.args[0].arg.t);
+            const up = try r.tensorAddr(c.args[1].arg.t);
+            const out = try r.tensorAddr(c.args[2].arg.t);
+            const limit: f32 = @floatCast(c.args[3].arg.f);
+            const rows: usize = @intCast(c.args[0].arg.t.shape[0]);
+            const cols: usize = @intCast(c.args[0].arg.t.shape[1]);
+            return k.loopSwiglu(gate, up, out, rows * cols, limit);
+        }
+        if (std.mem.eql(u8, step, "loop_add_shared")) {
+            const dt = c.args[0].arg.t;
+            const dst = try r.tensorAddr(dt);
+            const src = try r.tensorAddr(c.args[1].arg.t);
+            const rows: usize = @intCast(dt.shape[0]);
+            const cols: usize = @intCast(dt.shape[1]);
+            if (dt.dt == .bf16) return k.loopAddF32Bf16(dst, src, rows * cols);
+            return k.loopAddF32(dst, src, rows * cols);
+        }
+        if (std.mem.eql(u8, step, "loop_zero_slot")) {
+            const wts = try r.tensorAddr(c.args[0].arg.t);
+            const rows: usize = @intCast(c.args[0].arg.t.shape[0]);
+            const slots: usize = @intCast(c.args[0].arg.t.shape[1]);
+            const slot_idx: usize = @intCast(c.args[1].arg.i);
+            return k.loopZeroSlot(wts, rows, slots, slot_idx);
         }
         return glueMissing(step);
     }

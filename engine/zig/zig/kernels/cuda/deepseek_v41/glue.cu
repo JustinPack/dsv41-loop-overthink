@@ -453,3 +453,185 @@ extern "C" __global__ void __launch_bounds__(256) tf_dsv41_overthink_penalty_f32
     const unsigned int tok = ids[idx % K];
     if (tok >= vocab_lo && tok < vocab_hi) logits[(size_t)row * V_slice + (tok - vocab_lo)] -= lambda_val;
 }
+
+// ============================================================================
+// Recurrent-depth loop (sushi-dsv41-loop-v1 / 0069): entry, LoopCD, LoRA, shared expert
+// ============================================================================
+static __device__ __forceinline__ float tf_dsv41_loop_reduce_sum(float v) {
+    __shared__ float smem[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    const int nwarps = (blockDim.x + 31) >> 5;
+    float total = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
+    if (warp == 0) {
+        for (int o = 16; o > 0; o >>= 1) total += __shfl_down_sync(0xffffffffu, total, o);
+        if (lane == 0) smem[0] = total;
+    }
+    __syncthreads();
+    const float res = smem[0];
+    __syncthreads();
+    return res;
+}
+
+// WorkspaceEntry prep: for each (token, hc_stream) row i of length D:
+//   rms_af = sqrt(mean(af^2) + eps), rms_sf = sqrt(mean(sf^2) + eps)
+//   ns = sf / rms_sf, na = af / rms_af
+//   pair[i, 0..D) = ns, pair[i, D..2D) = na
+//   s_hat[i, 0..D) = ns * (rms_af / sqrt(mean(ns^2) + eps))
+extern "C" __global__ void tf_dsv41_loop_entry_prep(const __nv_bfloat16* __restrict__ anchor,
+                                                    const __nv_bfloat16* __restrict__ s,
+                                                    float* __restrict__ pair, float* __restrict__ s_hat,
+                                                    int D, float eps) {
+    const long long row = blockIdx.x;
+    const __nv_bfloat16* a_row = anchor + row * D;
+    const __nv_bfloat16* s_row = s + row * D;
+    float* p_row = pair + row * (2LL * D);
+    float* sh_row = s_hat + row * D;
+    float sum_a2 = 0.0f, sum_s2 = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float af = __bfloat162float(a_row[d]);
+        const float sf = __bfloat162float(s_row[d]);
+        sum_a2 += af * af;
+        sum_s2 += sf * sf;
+    }
+    const float inv_d = 1.0f / (float)D;
+    const float rms_af = sqrtf(tf_dsv41_loop_reduce_sum(sum_a2) * inv_d + eps);
+    const float rms_sf = sqrtf(tf_dsv41_loop_reduce_sum(sum_s2) * inv_d + eps);
+    const float inv_rms_af = 1.0f / rms_af;
+    const float inv_rms_sf = 1.0f / rms_sf;
+    float sum_ns2 = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float af = __bfloat162float(a_row[d]);
+        const float sf = __bfloat162float(s_row[d]);
+        const float ns = sf * inv_rms_sf;
+        const float na = af * inv_rms_af;
+        p_row[d] = ns;
+        p_row[D + d] = na;
+        sum_ns2 += ns * ns;
+    }
+    const float rms_ns = sqrtf(tf_dsv41_loop_reduce_sum(sum_ns2) * inv_d + eps);
+    const float ratio = rms_af / rms_ns;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) sh_row[d] = p_row[d] * ratio;
+}
+
+// WorkspaceEntry mix: out[r, h, d] = bf16(af + tanh(gs[h, d]) * (s_hat - af) + gm[h, d] * delta).
+extern "C" __global__ void tf_dsv41_loop_entry_mix(const __nv_bfloat16* __restrict__ anchor,
+                                                   const float* __restrict__ s_hat,
+                                                   const float* __restrict__ delta,
+                                                   const float* __restrict__ gs,
+                                                   const float* __restrict__ gm,
+                                                   __nv_bfloat16* __restrict__ out,
+                                                   long long rows, int hc, int D) {
+    const long long hcD = (long long)hc * D;
+    const long long total = rows * hcD;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)gridDim.x * blockDim.x) {
+        const long long hd_idx = i % hcD;
+        const float af = __bfloat162float(anchor[i]);
+        const float v = af + tanhf(gs[hd_idx]) * (s_hat[i] - af) + gm[hd_idx] * delta[i];
+        out[i] = __float2bfloat16_rn(v);
+    }
+}
+
+// LoopCD-Hidden: out = bf16(pushed * (rms(mf) / rms(pushed))), pushed = mf + omega * (mf - rf).
+extern "C" __global__ void tf_dsv41_loop_cd(const __nv_bfloat16* __restrict__ final_s,
+                                            const __nv_bfloat16* __restrict__ ref_s,
+                                            __nv_bfloat16* __restrict__ out,
+                                            int D, float omega, float eps) {
+    const long long row = blockIdx.x;
+    const __nv_bfloat16* m_row = final_s + row * D;
+    const __nv_bfloat16* r_row = ref_s + row * D;
+    __nv_bfloat16* o_row = out + row * D;
+    float sum_m2 = 0.0f, sum_p2 = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float mf = __bfloat162float(m_row[d]);
+        const float rf = __bfloat162float(r_row[d]);
+        const float pushed = mf + omega * (mf - rf);
+        sum_m2 += mf * mf;
+        sum_p2 += pushed * pushed;
+    }
+    const float inv_d = 1.0f / (float)D;
+    const float rms_m = sqrtf(tf_dsv41_loop_reduce_sum(sum_m2) * inv_d + eps);
+    const float rms_p = sqrtf(tf_dsv41_loop_reduce_sum(sum_p2) * inv_d + eps);
+    const float scale = rms_m / rms_p;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float mf = __bfloat162float(m_row[d]);
+        const float rf = __bfloat162float(r_row[d]);
+        const float pushed = mf + omega * (mf - rf);
+        o_row[d] = __float2bfloat16_rn(pushed * scale);
+    }
+}
+
+// Strided bf16 [rows, cols] (stride src_ld elements) -> contiguous fp32 [rows, cols].
+extern "C" __global__ void tf_dsv41_loop_bf16_to_f32(const __nv_bfloat16* __restrict__ src,
+                                                     long long src_ld, float* __restrict__ dst,
+                                                     int rows, int cols) {
+    const long long total = (long long)rows * cols;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)gridDim.x * blockDim.x) {
+        const long long r = i / cols;
+        const long long c = i % cols;
+        dst[i] = __bfloat162float(src[r * src_ld + c]);
+    }
+}
+
+// Add fp32 LoRA delta [rows, cols] into bf16 dst [rows, cols] (stride dst_ld).
+extern "C" __global__ void tf_dsv41_loop_lora_add_bf16(__nv_bfloat16* __restrict__ dst,
+                                                       long long dst_ld,
+                                                       const float* __restrict__ delta,
+                                                       int rows, int cols) {
+    const long long total = (long long)rows * cols;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)gridDim.x * blockDim.x) {
+        const long long r = i / cols;
+        const long long c = i % cols;
+        const __nv_bfloat16 d_bf = __float2bfloat16_rn(delta[i]);
+        dst[r * dst_ld + c] = __float2bfloat16_rn(__bfloat162float(dst[r * dst_ld + c]) + __bfloat162float(d_bf));
+    }
+}
+
+// Add fp32 src into fp32 dst in place.
+extern "C" __global__ void tf_dsv41_loop_add_f32(float* __restrict__ dst, const float* __restrict__ src,
+                                                 unsigned long long count) {
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (unsigned long long)gridDim.x * blockDim.x) {
+        dst[i] += src[i];
+    }
+}
+
+// Add fp32 src into bf16 dst in place (rounds the sum to bf16).
+extern "C" __global__ void tf_dsv41_loop_add_f32_bf16(__nv_bfloat16* __restrict__ dst,
+                                                      const float* __restrict__ src,
+                                                      unsigned long long count) {
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (unsigned long long)gridDim.x * blockDim.x) {
+        dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) + src[i]);
+    }
+}
+
+// Unfused shared-expert SwiGLU with swiglu_limit.
+extern "C" __global__ void tf_dsv41_loop_swiglu(const __nv_bfloat16* __restrict__ gate,
+                                                const __nv_bfloat16* __restrict__ up,
+                                                __nv_bfloat16* __restrict__ out,
+                                                unsigned long long count, float limit) {
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (unsigned long long)gridDim.x * blockDim.x) {
+        float g = __bfloat162float(gate[i]);
+        float u = __bfloat162float(up[i]);
+        if (limit > 0.0f) {
+            g = fminf(g, limit);
+            u = fminf(fmaxf(u, -limit), limit);
+        }
+        out[i] = __float2bfloat16_rn((g / (1.0f + expf(-g))) * u);
+    }
+}
+
+// Zero one slot column (the shared expert slot) of MoE routing weights [rows, slots].
+extern "C" __global__ void tf_dsv41_loop_zero_slot(float* __restrict__ wts, int rows, int slots, int slot_idx) {
+    for (int r = (int)(blockIdx.x * blockDim.x + threadIdx.x); r < rows; r += (int)(gridDim.x * blockDim.x)) {
+        wts[(long long)r * slots + slot_idx] = 0.0f;
+    }
+}

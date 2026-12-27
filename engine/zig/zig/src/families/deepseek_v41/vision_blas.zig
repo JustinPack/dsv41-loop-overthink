@@ -29,6 +29,7 @@ pub const Api = struct {
     cublasSetMathMode: *const fn (Handle, c_int) callconv(.c) S,
     cublasGetStatusName: *const fn (S) callconv(.c) ?[*:0]const u8,
     cublasGemmEx: *const fn (Handle, c_int, c_int, c_int, c_int, c_int, CPtr, u64, c_int, c_int, u64, c_int, c_int, CPtr, u64, c_int, c_int, c_int, c_int) callconv(.c) S,
+    cublasSgemm_v2: *const fn (Handle, c_int, c_int, c_int, c_int, c_int, *const f32, u64, c_int, u64, c_int, *const f32, u64, c_int) callconv(.c) S,
 };
 
 pub const Blas = struct {
@@ -64,6 +65,19 @@ pub const Blas = struct {
         const n = b.api.cublasGetStatusName(s);
         std.log.err("{s}: {s} ({d})", .{ what, if (n) |p| std.mem.span(p) else "?", s });
         return error.CublasFailed;
+    }
+
+    /// Row-major fp32 GEMM: C[m, n] = alpha * A[m, k] @ B[k, n] + beta * C[m, n] with row strides lda, ldb, ldc.
+    /// In column-major: C^T[n, m] = alpha * B^T[n, k] @ A^T[k, m] + beta * C^T[n, m] (transa N, transb N).
+    pub fn sgemm(b: *const Blas, stream: ?*anyopaque, workspace: u64, a: u64, lda: usize, mat_b: u64, ldb: usize, c: u64, ldc: usize, m: usize, n: usize, k: usize, alpha: f32, beta: f32) !void {
+        if (m == 0 or n == 0 or k == 0) return;
+        const api = b.api;
+        try b.check(api.cublasSetStream_v2(b.handle, stream), "cublasSetStream");
+        try b.check(api.cublasSetWorkspace_v2(b.handle, workspace, workspace_bytes), "cublasSetWorkspace");
+        try b.check(api.cublasSetMathMode(b.handle, default_math), "cublasSetMathMode");
+        const al = alpha;
+        const be = beta;
+        try b.check(api.cublasSgemm_v2(b.handle, op_n, op_n, @intCast(n), @intCast(m), @intCast(k), &al, mat_b, @intCast(ldb), a, @intCast(lda), &be, c, @intCast(ldc)), "cublasSgemm");
     }
 
     /// ``F.linear(x [m, k], W [n, k])`` -> y [m, n] bf16: column-major y^T [n, m] = W^T' x^T (opT on W, lda = ldb = k).

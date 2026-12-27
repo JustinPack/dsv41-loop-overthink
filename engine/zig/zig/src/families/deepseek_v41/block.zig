@@ -12,6 +12,7 @@ const calls = @import("calls.zig");
 const config = @import("config.zig");
 const moe = @import("block_moe.zig");
 const prefill = @import("block_prefill.zig");
+const loop_mod = @import("loop.zig");
 const Config = config.Config;
 const Arg = calls.Arg;
 const Named = calls.Named;
@@ -152,6 +153,8 @@ pub const Options = struct {
     /// a row-mode program (batch.zig, rowmode.zig: Python's RowWin): every row block scores the context bucket's keys
     /// (RowWin.sub keeps `cap`) and no window streams its top-k (backend.select: `not win.rows`)
     rows: bool = false,
+    /// recurrent-depth loop adapter (loop.zig, TF_DS_LOOP): core layers repeat and LoRA hooks apply
+    loop: ?*loop_mod.State = null,
 
     /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
     pub fn holdsDeferred(o: Options, rows: i64) bool {
@@ -204,6 +207,8 @@ pub const Emitter = struct {
     begin: calls.Begin = .window,
     /// the current layer's compression ratio (picks its rope table)
     layer_ratio: u32 = 0,
+    /// recurrent-depth loop pass (0: base SWA ring; >0: per-pass SWA ring)
+    pass: u32 = 0,
     /// TF_DSV41_BRANCHES: the stream the next calls go to, and the marks the next call carries
     br_side: bool = false,
     br_fork: bool = false,
@@ -661,6 +666,8 @@ pub const Emitter = struct {
         };
         const rows: i64 = if (ratio == 0) 2 * @as(i64, e.cfg.window) else @divFloor(e.o.limit, ratio) + 1;
         const kind = if (ratio == 0) "swa" else "comp";
+        if (ratio == 0 and e.pass > 0)
+            return .{ try e.buf("s.L{d}.swa.p{d}.v", .{ L, e.pass }, .u8, &.{ rows, 576 }), try e.buf("s.L{d}.swa.p{d}.s", .{ L, e.pass }, .u8, &.{ rows, 8 }) };
         return .{ try e.buf("s.L{d}.{s}.v", .{ L, kind }, .u8, &.{ rows, 576 }), try e.buf("s.L{d}.{s}.s", .{ L, kind }, .u8, &.{ rows, 8 }) };
     }
 
@@ -805,7 +812,7 @@ pub const Emitter = struct {
         e.br_side = false;
     }
 
-    pub fn attention(e: *Emitter, L: u32) !void {
+    pub fn attention(e: *Emitter, L: u32, lora_on: bool) !void {
         const n = e.n;
         const D: i64 = e.cfg.hidden;
         const md = e.cfg.mode(L);
@@ -846,6 +853,13 @@ pub const Emitter = struct {
             else => comp,
         }, .col = if (i == 3) @intCast(hd) else 0 };
         try e.fused("x", ps[0..xg.ws.len]);
+        const lora_xf = if (lora_on) try e.buf("w.loop.xf", .{}, .f32, &.{ n, D }) else Arg.none;
+        const lora_mid = if (lora_on) try e.buf("w.loop.lmid", .{}, .f32, &.{ n, @as(i64, @intCast(@max(e.o.loop.?.entry_rank, e.o.loop.?.lora_rank))) }) else Arg.none;
+        const lora_delta = if (lora_on) try e.buf("w.loop.ldelta", .{}, .f32, &.{ n, 4 * D }) else Arg.none;
+        if (lora_on) {
+            try e.glue("loop_lora", &.{ x, qa, lora_xf, lora_mid, lora_delta, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.wq_a) } });
+            try e.glue("loop_lora", &.{ x, kv, lora_xf, lora_mid, lora_delta, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.wkv) } });
+        }
         const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
         const kvn = try e.buf("L.kvn", .{}, .bf16, &.{ n, hd });
         // R1 (RMS_FOLD): no launch here; q_norm runs in its consumers' rot_in, kv_norm beside the SWA store
@@ -905,6 +919,7 @@ pub const Emitter = struct {
         // q group: wq_b
         const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
         try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = if (e.o.r1) qa else qn, .y = q, .k = e.cfg.q_lora, .n = @intCast(H * hd) }}, qnorm);
+        if (lora_on) try e.glue("loop_lora", &.{ qn, q, lora_xf, lora_mid, lora_delta, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.wq_b) } });
         try e.prefetchO(L);
         if (!e.o.r1) try e.rope(q, H, hd, hd - 64); // R1 (ATTN_ROPE): the attention kernel rotates q as it loads it
         if (indexer) try e.swaStore(L, kv, kvn);
@@ -973,7 +988,10 @@ pub const Emitter = struct {
             .n = e.cfg.o_lora,
         };
         try e.fused("o", po[0..g]);
-        try e.fused("wo_b", &.{.{ .w = try e.fmt("L{d}.attn.wo_b", .{L}), .x = oa, .y = try e.buf("L.part", .{}, .bf16, &.{ n, D }), .k = g * e.cfg.o_lora, .n = @intCast(D) }});
+        if (lora_on) try e.glue("loop_lora", &.{ o, oa, lora_xf, lora_mid, lora_delta, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.wo_a) } });
+        const part = try e.buf("L.part", .{}, .bf16, &.{ n, D });
+        try e.fused("wo_b", &.{.{ .w = try e.fmt("L{d}.attn.wo_b", .{L}), .x = oa, .y = part, .k = g * e.cfg.o_lora, .n = @intCast(D) }});
+        if (lora_on) try e.glue("loop_lora", &.{ oa, part, lora_xf, lora_mid, lora_delta, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.wo_b) } });
     }
 
     /// The indexer: query projection and rope, scores over the keys, top-k (a candidate source also picks candidate
@@ -1171,36 +1189,99 @@ pub const Emitter = struct {
 
     /// Every launch of a decode window of `n` rows from position `start` over `layers` (ascending, consecutive), and
     /// the head when `head` (the window ends the model).
+    /// One layer of the window: mHC sites, attention, exchange, MoE, exchange. `first`: the window's first layer
+    /// (site1, no layer scope). `next`: the layer whose L2 prefetch follows this one's MoE (null: none).
+    fn layer(e: *Emitter, L: u32, first: bool, lora_on: bool, next: ?u32) !void {
+        if (!first) e.begin = .layer;
+        e.layer_ratio = e.cfg.compressRatio(L);
+        if (e.cfg.isEngram(L)) {
+            if (!first) try moe.postOnly(e, null);
+            try moe.engram(e, L);
+            try moe.mhc(e, L, "hc_attn", if (first) .site1 else .site2);
+        } else try moe.mhc(e, L, "hc_attn", if (first) .site1 else .boundary);
+        try e.attention(L, lora_on);
+        try e.prefetchF(L);
+        const D: i64 = e.cfg.hidden;
+        try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+        try moe.mhc(e, L, "hc_ffn", .boundary);
+        try moe.moe(e, L, lora_on);
+        if (next) |nx| try e.prefetchX(nx);
+        if (e.o.r1)
+            try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) })
+        else
+            try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+        if (e.o.trace) {
+            const y = try e.buf("w.trace", .{}, .bf16, &.{ e.n, 4 * D });
+            try moe.postOnly(e, y);
+            try e.glue("trace", &.{ y, .{ .i = L } });
+        }
+    }
+
+    /// Every launch of a decode window of `n` rows from position `start` over `layers` (ascending, consecutive), and
+    /// the head when `head` (the window ends the model). With TF_DS_LOOP > 1 the core layers repeat and the entry /
+    /// LoopCD / LoRA hooks apply (loop.zig).
     pub fn window(e: *Emitter, layers: []const u32, head: bool) !void {
         // the window's positions and streams (this rank's embedding rows, their all-sum: the first exchange)
         try e.glue("positions", &.{ try e.pos(), try e.buf("w.pos64", .{}, .i64, &.{e.n}), try e.buf("w.lo", .{}, .i32, &.{e.n}) });
         try e.glue("embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, e.cfg.hidden }) });
-        for (layers, 0..) |L, i| {
-            if (i > 0) e.begin = .layer;
-            e.layer_ratio = e.cfg.compressRatio(L);
-            if (e.cfg.isEngram(L)) {
-                // Python's forward: an Engram block after the first runs the last exchange's post alone, Engram on the
-                // streams, then a site that collapses with the previous coefficients' pre (site2)
-                if (i > 0) try moe.postOnly(e, null);
-                try moe.engram(e, L);
-                try moe.mhc(e, L, "hc_attn", if (i == 0) .site1 else .site2);
-            } else try moe.mhc(e, L, "hc_attn", if (i == 0) .site1 else .boundary);
-            try e.attention(L);
-            try e.prefetchF(L);
+        const lp = e.o.loop;
+        if (lp == null or lp.?.core_start >= layers.len or lp.?.core_end > layers.len or lp.?.core_start >= lp.?.core_end) {
+            for (layers, 0..) |L, i| try e.layer(L, i == 0, false, if (i + 1 < layers.len) layers[i + 1] else null);
+        } else {
+            const l = lp.?;
+            const n = e.n;
+            const hc: i64 = e.cfg.hc_mult;
             const D: i64 = e.cfg.hidden;
-            try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
-            try moe.mhc(e, L, "hc_ffn", .boundary);
-            try moe.moe(e, L);
-            if (i + 1 < layers.len) try e.prefetchX(layers[i + 1]);
-            // R1 (MOE_BF16): down_combine stores the partial as bf16, the exchange takes it as is
-            if (e.o.r1)
-                try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) })
-            else
-                try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) });
-            if (e.o.trace) {
-                const y = try e.buf("w.trace", .{}, .bf16, &.{ e.n, 4 * D });
-                try moe.postOnly(e, y);
-                try e.glue("trace", &.{ y, .{ .i = L } });
+            const hcD = hc * D;
+            const anchor_h = try e.buf("w.loop.anchor_h", .{}, .bf16, &.{ n, hcD });
+            const anchor_pre = try e.buf("w.loop.anchor_pre", .{}, .f32, &.{ n, hc });
+            // prelude [0, core_start), stock
+            for (layers[0..l.core_start], 0..) |L, i| {
+                const nx = if (i + 1 < l.core_start) layers[i + 1] else layers[l.core_start];
+                try e.layer(L, i == 0, false, nx);
+            }
+            // save anchor_h and anchor_pre at core entry
+            try e.glue("loop_anchor", &.{ try e.streams(), anchor_h, try e.buf("w.c{d}.pre", .{e.coef}, .f32, &.{ n, hc }), anchor_pre });
+            // recurrent core passes p = 0 .. depth - 1 over [core_start, core_end)
+            for (0..l.cfg.depth) |p| {
+                if (p > 0) {
+                    const pair = try e.buf("w.loop.pair", .{}, .f32, &.{ n * hc, 2 * D });
+                    const shat = try e.buf("w.loop.shat", .{}, .f32, &.{ n * hc, D });
+                    const mid = try e.buf("w.loop.mid", .{}, .f32, &.{ n * hc, @as(i64, @intCast(@max(l.entry_rank, l.lora_rank))) });
+                    const delta = try e.buf("w.loop.delta", .{}, .f32, &.{ n, hcD });
+                    try e.glue("loop_entry", &.{ anchor_h, try e.streams(), try e.spare(), pair, shat, mid, delta, .{ .i = @intCast(p) } });
+                    e.cur = 1 - e.cur;
+                    try e.glue("loop_restore_pre", &.{ anchor_pre, try e.buf("w.c{d}.pre", .{e.coef}, .f32, &.{ n, hc }) });
+                }
+                e.pass = @intCast(p);
+                const lora_on = p >= 1 or l.control;
+                const core = layers[l.core_start..l.core_end];
+                for (core, 0..) |L, j| {
+                    const nx = if (j + 1 < core.len) core[j + 1] else if (p + 1 < l.cfg.depth) layers[l.core_start] else layers[l.core_end];
+                    try e.layer(L, l.core_start == 0 and p == 0 and j == 0, lora_on, nx);
+                }
+                if (l.cfg.omega != 0.0) {
+                    if (l.cfg.cd_ref == .first and p == 0)
+                        try e.glue("loop_save_s", &.{ try e.streams(), try e.buf("w.loop.s_first", .{}, .bf16, &.{ n, hcD }) });
+                    if (l.cfg.cd_ref == .prev and p + 2 == l.cfg.depth)
+                        try e.glue("loop_save_s", &.{ try e.streams(), try e.buf("w.loop.s_prev", .{}, .bf16, &.{ n, hcD }) });
+                }
+            }
+            e.pass = 0;
+            if (l.cfg.omega != 0.0) {
+                const ref = if (l.cfg.cd_ref == .first)
+                    try e.buf("w.loop.s_first", .{}, .bf16, &.{ n, hcD })
+                else
+                    try e.buf("w.loop.s_prev", .{}, .bf16, &.{ n, hcD });
+                try e.glue("loop_cd", &.{ try e.streams(), ref, try e.spare() });
+                e.cur = 1 - e.cur;
+            }
+            // coda [core_end, layers.len) with coda LoRA
+            const coda_lora = l.codaLoraActive();
+            const coda = layers[l.core_end..];
+            for (coda, 0..) |L, i| {
+                const nx = if (i + 1 < coda.len) coda[i + 1] else null;
+                try e.layer(L, false, coda_lora, nx);
             }
         }
         if (head) try moe.finish(e);

@@ -465,6 +465,16 @@ pub const Functions = struct {
     vs_choose: ?cuda.Function = null,
     /// glue.cu's overthinking penalty (TF_OVERTHINK_LAMBDA); optional, null in a fatbin built before it
     overthink: ?cuda.Function = null,
+    /// glue.cu's recurrent-depth loop kernels (loop.zig, TF_DS_LOOP); optional, null in an older fatbin
+    loop_entry_prep: ?cuda.Function = null,
+    loop_entry_mix: ?cuda.Function = null,
+    loop_cd: ?cuda.Function = null,
+    loop_bf16_to_f32: ?cuda.Function = null,
+    loop_lora_add_bf16: ?cuda.Function = null,
+    loop_add_f32: ?cuda.Function = null,
+    loop_add_f32_bf16: ?cuda.Function = null,
+    loop_swiglu: ?cuda.Function = null,
+    loop_zero_slot: ?cuda.Function = null,
     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
 
     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
@@ -527,6 +537,15 @@ pub const Functions = struct {
         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
         f.overthink = m_glue.function(glue.overthink_sym) catch null;
+        f.loop_entry_prep = m_glue.function(glue.loop_entry_prep_sym) catch null;
+        f.loop_entry_mix = m_glue.function(glue.loop_entry_mix_sym) catch null;
+        f.loop_cd = m_glue.function(glue.loop_cd_sym) catch null;
+        f.loop_bf16_to_f32 = m_glue.function(glue.loop_bf16_to_f32_sym) catch null;
+        f.loop_lora_add_bf16 = m_glue.function(glue.loop_lora_add_bf16_sym) catch null;
+        f.loop_add_f32 = m_glue.function(glue.loop_add_f32_sym) catch null;
+        f.loop_add_f32_bf16 = m_glue.function(glue.loop_add_f32_bf16_sym) catch null;
+        f.loop_swiglu = m_glue.function(glue.loop_swiglu_sym) catch null;
+        f.loop_zero_slot = m_glue.function(glue.loop_zero_slot_sym) catch null;
         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
         return f;
     }
@@ -657,6 +676,16 @@ pub const glue = struct {
     pub const pick_max_rows = 1024;
     /// the overthinking penalty (overthink.zig, TF_OVERTHINK_LAMBDA); optional, as ds_cands
     pub const overthink_sym: [:0]const u8 = "tf_dsv41_overthink_penalty_f32";
+    /// the recurrent-depth loop kernels (loop.zig, TF_DS_LOOP); optional, as ds_cands
+    pub const loop_entry_prep_sym: [:0]const u8 = "tf_dsv41_loop_entry_prep";
+    pub const loop_entry_mix_sym: [:0]const u8 = "tf_dsv41_loop_entry_mix";
+    pub const loop_cd_sym: [:0]const u8 = "tf_dsv41_loop_cd";
+    pub const loop_bf16_to_f32_sym: [:0]const u8 = "tf_dsv41_loop_bf16_to_f32";
+    pub const loop_lora_add_bf16_sym: [:0]const u8 = "tf_dsv41_loop_lora_add_bf16";
+    pub const loop_add_f32_sym: [:0]const u8 = "tf_dsv41_loop_add_f32";
+    pub const loop_add_f32_bf16_sym: [:0]const u8 = "tf_dsv41_loop_add_f32_bf16";
+    pub const loop_swiglu_sym: [:0]const u8 = "tf_dsv41_loop_swiglu";
+    pub const loop_zero_slot_sym: [:0]const u8 = "tf_dsv41_loop_zero_slot";
 
     fn grid(n: u64) usize {
         return @intCast(@max(1, @min((n + 255) / 256, 4096)));
@@ -1286,6 +1315,127 @@ pub const Ops = struct {
         a.add(@as(c_int, @intCast(cols)));
         a.add(out);
         try o.glueGo(.carry, cols, &a);
+    }
+
+    /// glue.cu loop entry prep: pair [n_rows, 2D], s_hat [n_rows, D] from anchor/state bf16 [n_rows, D].
+    pub fn loopEntryPrep(o: Ops, anchor: u64, state: u64, pair: u64, s_hat: u64, n_rows: usize, d: usize, eps: f32) !void {
+        const f = o.f.loop_entry_prep orelse return error.NoLoopKernel;
+        if (n_rows == 0) return;
+        var a: cuda.Args = .{};
+        a.add(anchor);
+        a.add(state);
+        a.add(pair);
+        a.add(s_hat);
+        a.add(@as(c_int, @intCast(d)));
+        a.add(eps);
+        try o.go(f, .{ n_rows, 1, 1 }, 256, 0, null, &a);
+    }
+
+    /// glue.cu loop entry mix: out = bf16(anchor + tanh(gs)*(s_hat-anchor) + gm*delta).
+    pub fn loopEntryMix(o: Ops, anchor: u64, s_hat: u64, delta: u64, gs: u64, gm: u64, out: u64, rows: usize, hc: usize, d: usize) !void {
+        const f = o.f.loop_entry_mix orelse return error.NoLoopKernel;
+        const total = rows * hc * d;
+        if (total == 0) return;
+        var a: cuda.Args = .{};
+        a.add(anchor);
+        a.add(s_hat);
+        a.add(delta);
+        a.add(gs);
+        a.add(gm);
+        a.add(out);
+        a.add(@as(i64, @intCast(rows)));
+        a.add(@as(c_int, @intCast(hc)));
+        a.add(@as(c_int, @intCast(d)));
+        try o.go(f, .{ glue.grid(total), 1, 1 }, 256, 0, null, &a);
+    }
+
+    /// glue.cu LoopCD-Hidden: out = bf16(pushed * rms(mf)/rms(pushed)).
+    pub fn loopCd(o: Ops, final_s: u64, ref_s: u64, out: u64, n_rows: usize, d: usize, omega: f32, eps: f32) !void {
+        const f = o.f.loop_cd orelse return error.NoLoopKernel;
+        if (n_rows == 0) return;
+        var a: cuda.Args = .{};
+        a.add(final_s);
+        a.add(ref_s);
+        a.add(out);
+        a.add(@as(c_int, @intCast(d)));
+        a.add(omega);
+        a.add(eps);
+        try o.go(f, .{ n_rows, 1, 1 }, 256, 0, null, &a);
+    }
+
+    /// glue.cu strided bf16 -> contiguous fp32.
+    pub fn loopBf16ToF32(o: Ops, src: u64, src_ld: usize, dst: u64, rows: usize, cols: usize) !void {
+        const f = o.f.loop_bf16_to_f32 orelse return error.NoLoopKernel;
+        const total = rows * cols;
+        if (total == 0) return;
+        var a: cuda.Args = .{};
+        a.add(src);
+        a.add(@as(i64, @intCast(src_ld)));
+        a.add(dst);
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(cols)));
+        try o.go(f, .{ glue.grid(total), 1, 1 }, 256, 0, null, &a);
+    }
+
+    /// glue.cu add fp32 delta into bf16 dst.
+    pub fn loopLoraAddBf16(o: Ops, dst: u64, dst_ld: usize, delta: u64, rows: usize, cols: usize) !void {
+        const f = o.f.loop_lora_add_bf16 orelse return error.NoLoopKernel;
+        const total = rows * cols;
+        if (total == 0) return;
+        var a: cuda.Args = .{};
+        a.add(dst);
+        a.add(@as(i64, @intCast(dst_ld)));
+        a.add(delta);
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(cols)));
+        try o.go(f, .{ glue.grid(total), 1, 1 }, 256, 0, null, &a);
+    }
+
+    /// glue.cu add fp32 src into fp32 dst.
+    pub fn loopAddF32(o: Ops, dst: u64, src: u64, count: usize) !void {
+        const f = o.f.loop_add_f32 orelse return error.NoLoopKernel;
+        if (count == 0) return;
+        var a: cuda.Args = .{};
+        a.add(dst);
+        a.add(src);
+        a.add(@as(u64, count));
+        try o.go(f, .{ glue.grid(count), 1, 1 }, 256, 0, null, &a);
+    }
+
+    /// glue.cu add fp32 src into bf16 dst.
+    pub fn loopAddF32Bf16(o: Ops, dst: u64, src: u64, count: usize) !void {
+        const f = o.f.loop_add_f32_bf16 orelse return error.NoLoopKernel;
+        if (count == 0) return;
+        var a: cuda.Args = .{};
+        a.add(dst);
+        a.add(src);
+        a.add(@as(u64, count));
+        try o.go(f, .{ glue.grid(count), 1, 1 }, 256, 0, null, &a);
+    }
+
+    /// glue.cu shared-expert SwiGLU with swiglu_limit.
+    pub fn loopSwiglu(o: Ops, gate: u64, up: u64, out: u64, count: usize, limit: f32) !void {
+        const f = o.f.loop_swiglu orelse return error.NoLoopKernel;
+        if (count == 0) return;
+        var a: cuda.Args = .{};
+        a.add(gate);
+        a.add(up);
+        a.add(out);
+        a.add(@as(u64, count));
+        a.add(limit);
+        try o.go(f, .{ glue.grid(count), 1, 1 }, 256, 0, null, &a);
+    }
+
+    /// glue.cu zero one slot column of MoE routing weights.
+    pub fn loopZeroSlot(o: Ops, wts: u64, rows: usize, slots: usize, slot_idx: usize) !void {
+        const f = o.f.loop_zero_slot orelse return error.NoLoopKernel;
+        if (rows == 0) return;
+        var a: cuda.Args = .{};
+        a.add(wts);
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(slots)));
+        a.add(@as(c_int, @intCast(slot_idx)));
+        try o.go(f, .{ glue.grid(rows), 1, 1 }, 256, 0, null, &a);
     }
 
     /// tfl2pf launch_segments: (address, bytes) table prefetched to L2 (bulk: cp.async.bulk.prefetch).

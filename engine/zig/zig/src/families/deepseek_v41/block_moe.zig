@@ -4,6 +4,7 @@
 const std = @import("std");
 const calls = @import("calls.zig");
 const block = @import("block.zig");
+const loop = @import("loop.zig");
 const E = block.Emitter;
 const Arg = calls.Arg;
 const wide = @import("block_wide.zig");
@@ -141,7 +142,7 @@ pub fn postOnly(e: *E, out: ?calls.Arg) !void {
 
 /// Router GEMV, the top-p prune and upstream's group (a DSpark block's router groups itself), then the routed + shared
 /// experts: upstream rot_in, x3ld gate/up, the gate/up epilogue, x3ld down, down_combine (this rank's fp32 partial).
-pub fn moe(e: *E, L: u32) !void {
+pub fn moe(e: *E, L: u32, lora_on: bool) !void {
     const n = e.n;
     const D: i64 = e.cfg.hidden;
     const backbone = e.cfg.isBackbone(L);
@@ -239,6 +240,8 @@ pub fn moe(e: *E, L: u32) !void {
     // after a prune, kit_weights' fp16 rounding (a pointwise op the forward runs) gives new weights
     const cw = if (!fold) try e.buf("L.wts16", .{}, .f32, &.{ n, slots }) else wts;
     const out = try e.buf("L.moe", .{}, if (e.o.r1 and backbone) .bf16 else .f32, &.{ n, D });
+    // loop LoRA: zero the shared expert's slot so x3ld runs the routed experts alone; the shared expert runs unfused
+    if (lora_on and e.o.loop != null) try e.glue("loop_zero_slot", &.{ cw, .{ .i = ex.topk } });
     const limit: Arg = .{ .f = E.dec(e.cfg.swiglu_limit) };
     if (e.o.x3ld_epi) {
         // TF_DSV41_X3LD_EPI (x3ld_epi.cu): the same x3ld work with gateup_epilogue / down_combine in its tail behind a
@@ -259,6 +262,7 @@ pub fn moe(e: *E, L: u32) !void {
             .{ .i = slots }, .{ .i = 2 },     .{ .i = 8 },       .{ .i = 1 },       .{ .i = dn[0] },          .{ .i = dn[1] },
             pick,            svh_d,           y,                 cw,                out,         .{ .i = Et }, ticket,
         });
+        try loopShared(e, L, x, out, lora_on);
         return;
     }
     try e.ext("tf_dsv41_x3ld_v1.grouped", &.{
@@ -297,6 +301,31 @@ pub fn moe(e: *E, L: u32) !void {
         .{ .i = D },                                      .{ .i = 1 },
         .{ .i = slots },                                  .{ .i = Et },
     });
+    try loopShared(e, L, x, out, lora_on);
+}
+
+/// The loop adapter's unfused shared expert (EXL3 w1/w3/w2 + LoRA w1/w3/w2 + SwiGLU(limit)), added into `out`.
+fn loopShared(e: *E, L: u32, x: Arg, out: Arg, lora_on: bool) !void {
+    if (!lora_on) return;
+    const lp = e.o.loop orelse return;
+    const n = e.n;
+    const D: i64 = e.cfg.hidden;
+    const I: i64 = e.cfg.expert_width / e.o.world;
+    const g = try e.buf("L.loop.sh.g", .{}, .bf16, &.{ n, I });
+    const u = try e.buf("L.loop.sh.u", .{}, .bf16, &.{ n, I });
+    try e.upstream(try e.fmt("L{d}.moe.shared.0.w1", .{L}), x, D, I, g);
+    try e.upstream(try e.fmt("L{d}.moe.shared.0.w3", .{L}), x, D, I, u);
+    const xf = try e.buf("w.loop.xf", .{}, .f32, &.{ n, D });
+    const mid = try e.buf("w.loop.lmid", .{}, .f32, &.{ n, @as(i64, @intCast(@max(lp.entry_rank, lp.lora_rank))) });
+    const delta = try e.buf("w.loop.ldelta", .{}, .f32, &.{ n, 4 * D });
+    try e.glue("loop_lora", &.{ x, g, xf, mid, delta, .{ .i = L }, .{ .i = @intFromEnum(loop.LoraKind.w1) } });
+    try e.glue("loop_lora", &.{ x, u, xf, mid, delta, .{ .i = L }, .{ .i = @intFromEnum(loop.LoraKind.w3) } });
+    const act = try e.buf("L.loop.sh.act", .{}, .bf16, &.{ n, I });
+    try e.glue("loop_swiglu", &.{ g, u, act, .{ .f = E.dec(e.cfg.swiglu_limit) } });
+    const d = try e.buf("L.loop.sh.d", .{}, .f32, &.{ n, D });
+    try e.upstream(try e.fmt("L{d}.moe.shared.0.w2", .{L}), act, I, D, d);
+    try e.glue("loop_lora_f32", &.{ act, d, xf, mid, .{ .i = L }, .{ .i = @intFromEnum(loop.LoraKind.w2) } });
+    try e.glue("loop_add_shared", &.{ out, d });
 }
 
 /// Engram (layers 1 and 14), before the layer's first mHC site: wkv over the hashed rows, the gated fusion into the
