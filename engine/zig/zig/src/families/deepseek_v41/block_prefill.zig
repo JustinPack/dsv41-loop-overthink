@@ -46,6 +46,7 @@ const calls = @import("calls.zig");
 const block = @import("block.zig");
 const config = @import("config.zig");
 const moe = @import("block_moe.zig");
+const loop_mod = @import("loop.zig");
 const longpf = @import("longpf.zig");
 const gm2pf = @import("gm2pf.zig");
 const ced = @import("ced.zig");
@@ -490,15 +491,22 @@ const Seg = struct {
         });
     }
 
-    /// The SWA ring this segment's layer L stores into (values, scales): the staging ring or the slot's.
+    /// The SWA ring this segment's layer L stores into (values, scales): the staging ring or the slot's. Loop pass > 0
+    /// uses its own per-pass ring (loop.zig).
     fn swa(s: *Seg, L: u32) ![2]Arg {
         const e = s.e;
-        if (s.staged) return .{ try e.buf("s.stage.v", .{}, .u8, &.{ s.ring, 576 }), try e.buf("s.stage.s", .{}, .u8, &.{ s.ring, 8 }) };
+        if (s.staged) {
+            if (e.pass > 0)
+                return .{ try e.buf("s.stage.p{d}.v", .{e.pass}, .u8, &.{ s.ring, 576 }), try e.buf("s.stage.p{d}.s", .{e.pass}, .u8, &.{ s.ring, 8 }) };
+            return .{ try e.buf("s.stage.v", .{}, .u8, &.{ s.ring, 576 }), try e.buf("s.stage.s", .{}, .u8, &.{ s.ring, 8 }) };
+        }
         return slotRing(e, L);
     }
 
     fn slotRing(e: *E, L: u32) ![2]Arg {
         const r = 2 * @as(i64, e.cfg.window);
+        if (e.pass > 0)
+            return .{ try e.buf("s.L{d}.swa.p{d}.v", .{ L, e.pass }, .u8, &.{ r, 576 }), try e.buf("s.L{d}.swa.p{d}.s", .{ L, e.pass }, .u8, &.{ r, 8 }) };
         return .{ try e.buf("s.L{d}.swa.v", .{L}, .u8, &.{ r, 576 }), try e.buf("s.L{d}.swa.s", .{L}, .u8, &.{ r, 8 }) };
     }
 
@@ -848,7 +856,7 @@ const Seg = struct {
         try s.leave(total);
     }
 
-    fn attention(s: *Seg, L: u32) !void {
+    fn attention(s: *Seg, L: u32, lora_on: bool) !void {
         const e = s.e;
         const n = e.n;
         const D: i64 = e.cfg.hidden;
@@ -866,6 +874,13 @@ const Seg = struct {
         const kva = try e.buf("L.kva", .{}, .bf16, &.{ n, hd });
         try s.proj(try e.fmt("L{d}.attn.wq_a", .{L}), .lanes, x, D, e.cfg.q_lora, qa);
         try s.proj(try e.fmt("L{d}.attn.wkv", .{L}), .lanes, x, D, hd, kva);
+        const lora_xf = if (lora_on) try e.buf("w.loop.xf", .{}, .f32, &.{ n, D }) else Arg.none;
+        const lora_mid = if (lora_on) try e.buf("w.loop.lmid", .{}, .f32, &.{ n, @as(i64, @intCast(@max(e.o.loop.?.entry_rank, e.o.loop.?.lora_rank))) }) else Arg.none;
+        const lora_delta = if (lora_on) try e.buf("w.loop.ldelta", .{}, .f32, &.{ n, 4 * D }) else Arg.none;
+        if (lora_on) {
+            try e.glue("loop_lora", &.{ x, qa, lora_xf, lora_mid, lora_delta, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.wq_a) } });
+            try e.glue("loop_lora", &.{ x, kva, lora_xf, lora_mid, lora_delta, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.wkv) } });
+        }
         const cproj: Arg = if (own_kv) try s.compProj(L) else undefined;
         const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
         const kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
@@ -882,6 +897,7 @@ const Seg = struct {
         });
         const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
         try s.proj(try e.fmt("L{d}.attn.wq_b", .{L}), .lanes, qn, e.cfg.q_lora, H * hd, q);
+        if (lora_on) try e.glue("loop_lora", &.{ qn, q, lora_xf, lora_mid, lora_delta, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.wq_b) } });
         const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, IH * ID });
         if (indexer) try s.proj(try e.fmt("L{d}.attn.ix_wq_b", .{L}), .lanes, qn, e.cfg.q_lora, IH * ID, qi);
         if (s.short) try e.prefetchO(L);
@@ -916,7 +932,7 @@ const Seg = struct {
         const ol: i64 = e.cfg.o_lora;
         const gk = hg * hd;
         const z: Out = .{ .role = .{ .buf = "L.z" }, .dt = .bf16, .stride = groups * ol };
-        const k = s.pieces();
+        const k = if (lora_on) 1 else s.pieces();
         if (k == 1) {
             var g: i64 = 0;
             while (g < groups) : (g += 1) {
@@ -924,7 +940,12 @@ const Seg = struct {
                 zg.offset = g * ol * 2;
                 try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ gk, 1 }, g * n * gk * 2), gk, ol, zg);
             }
-            return s.proj(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol }), groups * ol, D, try e.buf("L.part", .{}, .bf16, &.{ n, D }));
+            const zall = try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol });
+            if (lora_on) try e.glue("loop_lora", &.{ o, zall, lora_xf, lora_mid, lora_delta, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.wo_a) } });
+            const part = try e.buf("L.part", .{}, .bf16, &.{ n, D });
+            try s.proj(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, zall, groups * ol, D, part);
+            if (lora_on) try e.glue("loop_lora", &.{ zall, part, lora_xf, lora_mid, lora_delta, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.wo_b) } });
+            return;
         }
         // TF_DSV41_PF_OVERLAP: wo_a's groups and wo_b a row piece at a time (each GEMM row-independent, the same bits at
         // any M), each piece's partial sent while the next piece's GEMMs run
@@ -1055,18 +1076,18 @@ const Seg = struct {
     // -----------------------------------------------------------------------------------------------------------
     // MoE (prefill_moe.forward: router, x3gm's ragged launches, the shared expert's GEMMs)
 
-    fn moeBlock(s: *Seg, L: u32) !void {
+    fn moeBlock(s: *Seg, L: u32, lora_on: bool) !void {
         const e = s.e;
-        if (e.o.image_rows != 0) return s.moeSplit(L);
+        if (e.o.image_rows != 0) return s.moeSplit(L, lora_on);
         const D: i64 = e.cfg.hidden;
-        return s.moeRows(L, e.n, try e.buf("w.out", .{}, .bf16, &.{ e.n, D }), "bias", try e.buf("L.moe16", .{}, .bf16, &.{ e.n, D }), false);
+        return s.moeRows(L, e.n, try e.buf("w.out", .{}, .bf16, &.{ e.n, D }), "bias", try e.buf("L.moe16", .{}, .bf16, &.{ e.n, D }), false, lora_on);
     }
 
     /// vision.moe (TF_DSV41_BIAS_VL): the segment's image rows through the MoE as their own call, routed with
     /// gate.bias_vl, then the text rows with gate.bias, each a whole prefill_moe.forward at its own row count; the
     /// partials go back to their rows (glue image_split / image_merge: the positions from the segment's ids).
     /// image_rows < 0 (the buffer plan): both calls at the segment's rows, so every role is sized for any split.
-    fn moeSplit(s: *Seg, L: u32) !void {
+    fn moeSplit(s: *Seg, L: u32, lora_on: bool) !void {
         const e = s.e;
         const D: i64 = e.cfg.hidden;
         const n = e.n;
@@ -1077,18 +1098,18 @@ const Seg = struct {
         const xt: Arg = if (nt > 0) try e.buf("w.out.txt", .{}, .bf16, &.{ nt, D }) else try e.empty(.bf16);
         try e.glue("image_split", &.{ x, xi, xt });
         const pi = try e.buf("L.moe16.img", .{}, .bf16, &.{ ni, D });
-        try s.moeRows(L, ni, xi, "bias_vl", pi, false);
+        try s.moeRows(L, ni, xi, "bias_vl", pi, false, lora_on);
         var pt = try e.empty(.bf16);
         if (nt > 0) {
             pt = try e.buf("L.moe16.txt", .{}, .bf16, &.{ nt, D });
-            try s.moeRows(L, nt, xt, "bias", pt, true);
+            try s.moeRows(L, nt, xt, "bias", pt, true, lora_on);
         }
         try e.glue("image_merge", &.{ pi, pt, try e.buf("L.moe16", .{}, .bf16, &.{ n, D }) });
     }
 
     /// prefill_moe.forward over `n` rows at `x`: the router with gate.<bias>, x3gm's ragged launches, the shared
     /// expert, bf16(routed + shared) into `part`; `again`: the layer's second call (its MoE ticket, not the next layer's)
-    fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part: Arg, again: bool) !void {
+    fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part: Arg, again: bool, lora_on: bool) !void {
         const e = s.e;
         // the call's own rows are the emitter's rows (the projections' M, their scratch): a plain n-row segment's MoE
         const seg_rows = e.n;
@@ -1214,7 +1235,7 @@ const Seg = struct {
         // the shared expert: gate and up GEMMs, the clamped SiLU product (torch), the down GEMM
         // TF_DSV41_PF_OVERLAP (a whole segment's MoE call): the shared expert and bf16(routed + shared) a row piece at a
         // time (row-independent GEMMs and row-wise glue: the same bits), each piece's partial sent while the next runs
-        const k: i64 = if (e.cfg.shared_experts > 0 and n == seg_rows and part.t.role == .buf and std.mem.eql(u8, part.t.role.buf, "L.moe16")) s.pieces() else 1;
+        const k: i64 = if (lora_on) 1 else if (e.cfg.shared_experts > 0 and n == seg_rows and part.t.role == .buf and std.mem.eql(u8, part.t.role.buf, "L.moe16")) s.pieces() else 1;
         if (k > 1) {
             const sh = try e.fmt("{s}.shared.0", .{pre});
             const g = try e.buf("L.sh.g", .{}, .f32, &.{ n, I });
@@ -1251,8 +1272,19 @@ const Seg = struct {
             const sy = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
             try s.proj(try e.fmt("{s}.w1", .{sh}), .stored, x, D, I, g);
             try s.proj(try e.fmt("{s}.w3", .{sh}), .stored, x, D, I, u);
+            if (lora_on) {
+                const xf = try e.buf("w.loop.xf", .{}, .f32, &.{ n, D });
+                const mid = try e.buf("w.loop.lmid", .{}, .f32, &.{ n, @as(i64, @intCast(@max(e.o.loop.?.entry_rank, e.o.loop.?.lora_rank))) });
+                try e.glue("loop_lora_f32", &.{ x, g, xf, mid, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.w1) } });
+                try e.glue("loop_lora_f32", &.{ x, u, xf, mid, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.w3) } });
+            }
             try e.glue("swiglu", &.{ g, u, act, .{ .f = lim } });
             try s.proj(try e.fmt("{s}.w2", .{sh}), .stored, act, I, D, sy);
+            if (lora_on) {
+                const xf = try e.buf("w.loop.xf", .{}, .f32, &.{ n, D });
+                const mid = try e.buf("w.loop.lmid", .{}, .f32, &.{ n, @as(i64, @intCast(@max(e.o.loop.?.entry_rank, e.o.loop.?.lora_rank))) });
+                try e.glue("loop_lora_f32x", &.{ act, sy, xf, mid, .{ .i = L }, .{ .i = @intFromEnum(loop_mod.LoraKind.w2) } });
+            }
             try e.glue("moe_sum", &.{ routed, sy, part });
         } else try e.glue("moe_sum", &.{ routed, part });
     }
@@ -1294,6 +1326,40 @@ const Seg = struct {
         return e.buf("{s}.recv." ++ which, .{if (s.short) "w" else "L"}, .bf16, &.{ e.o.world, e.n, e.cfg.hidden });
     }
 
+    /// One layer of the segment: mHC sites, attention, exchange, MoE, exchange. `first`: the segment's first layer.
+    /// `next`: the layer whose L2 prefetch follows this one's MoE (null: none).
+    fn layer(s: *Seg, L: u32, first: bool, lora_on: bool, next: ?u32) !void {
+        const e = s.e;
+        const n = e.n;
+        const D: i64 = e.cfg.hidden;
+        if (!first) e.begin = .layer;
+        if (!first) if (e.marks) |m| try m.append(e.a, e.out.items.len);
+        e.layer_ratio = e.cfg.compressRatio(L);
+        if (s.part == .decoder and first) {
+            // entered (forward._layers): the first block's attention site is the stash's
+        } else if (first or e.cfg.isEngram(L)) {
+            if (!first) try s.postOnly(try e.streams());
+            if (e.cfg.isEngram(L)) try s.engram(L);
+            try s.site(L, "hc_attn", if (first) .site1 else .site2);
+        } else try s.site(L, "hc_attn", .boundary);
+        if (s.part == .encoder and next == null) return s.encoderEnd(L);
+        try s.attention(L, lora_on);
+        if (s.short) try e.prefetchF(L);
+        if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
+        s.sent_attn = false;
+        if (e.marks) |m| try m.append(e.a, e.out.items.len);
+        try s.site(L, "hc_ffn", .boundary);
+        try s.moeBlock(L, lora_on);
+        if (next) |nx| if (s.short) try e.prefetchX(nx);
+        if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
+        s.sent_moe = false;
+        if (e.o.trace) {
+            const y = try e.buf("w.trace", .{}, .bf16, &.{ n, 4 * D });
+            try s.postOnly(y);
+            try e.glue("trace", &.{ y, .{ .i = L } });
+        }
+    }
+
     fn run(s: *Seg, layers: []const u32, head: bool) !void {
         const e = s.e;
         const n = e.n;
@@ -1321,37 +1387,63 @@ const Seg = struct {
             try e.glue("positions", &.{ try pos(e), try e.buf("w.pos64", .{}, .i64, &.{n}), try e.buf("w.lo", .{}, .i32, &.{n}) });
             try e.glue("embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) });
         }
-        for (layers, 0..) |L, i| {
-            if (i > 0) e.begin = .layer;
-            // TF_DSV41_PF_TBO: a layer's attention part starts here (the first's at the program's first call)
-            if (i > 0) if (e.marks) |m| try m.append(e.a, e.out.items.len);
-            e.layer_ratio = e.cfg.compressRatio(L);
-            if (s.part == .decoder and i == 0) {
-                // entered (forward._layers): the first block's attention site is the stash's
-            } else if (i == 0 or e.cfg.isEngram(L)) {
-                // the run's first block, or an Engram block: the last exchange's post alone, Engram, then a site that
-                // collapses with the previous coefficients' pre
-                if (i > 0) try s.postOnly(try e.streams());
-                if (e.cfg.isEngram(L)) try s.engram(L);
-                try s.site(L, "hc_attn", if (i == 0) .site1 else .site2);
-            } else try s.site(L, "hc_attn", .boundary);
-            // CED's encoder pass stops at the decoder's first layer once its site and compressor ran (`upto`)
-            if (s.part == .encoder and i + 1 == layers.len) return s.encoderEnd(L);
-            try s.attention(L);
-            if (s.short) try e.prefetchF(L);
-            // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
-            if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
-            s.sent_attn = false;
-            if (e.marks) |m| try m.append(e.a, e.out.items.len); // its MoE part
-            try s.site(L, "hc_ffn", .boundary);
-            try s.moeBlock(L);
-            if (s.short and i + 1 < layers.len) try e.prefetchX(layers[i + 1]);
-            if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
-            s.sent_moe = false;
-            if (e.o.trace) {
-                const y = try e.buf("w.trace", .{}, .bf16, &.{ n, 4 * D });
-                try s.postOnly(y);
-                try e.glue("trace", &.{ y, .{ .i = L } });
+        const lp = e.o.loop;
+        if (lp == null or s.part != .whole or s.multi != null or lp.?.core_start >= layers.len or lp.?.core_end > layers.len or lp.?.core_start >= lp.?.core_end) {
+            for (layers, 0..) |L, i| {
+                const nx = if (i + 1 < layers.len) layers[i + 1] else null;
+                try s.layer(L, i == 0, false, nx);
+            }
+        } else {
+            const l = lp.?;
+            const hc: i64 = e.cfg.hc_mult;
+            const hcD = hc * D;
+            const anchor_h = try e.buf("w.loop.anchor_h", .{}, .bf16, &.{ n, hcD });
+            const anchor_pre = try e.buf("w.loop.anchor_pre", .{}, .f32, &.{ n, hc });
+            for (layers[0..l.core_start], 0..) |L, i| {
+                const nx = if (i + 1 < l.core_start) layers[i + 1] else layers[l.core_start];
+                try s.layer(L, i == 0, false, nx);
+            }
+            const c0 = try Seg.coefs(e, e.coef);
+            try e.glue("loop_anchor", &.{ try e.streams(), anchor_h, c0[0], anchor_pre });
+            for (0..l.cfg.depth) |p| {
+                if (p > 0) {
+                    const pair = try e.buf("w.loop.pair", .{}, .f32, &.{ n * hc, 2 * D });
+                    const shat = try e.buf("w.loop.shat", .{}, .f32, &.{ n * hc, D });
+                    const mid = try e.buf("w.loop.mid", .{}, .f32, &.{ n * hc, @as(i64, @intCast(@max(l.entry_rank, l.lora_rank))) });
+                    const delta = try e.buf("w.loop.delta", .{}, .f32, &.{ n, hcD });
+                    try e.glue("loop_entry", &.{ anchor_h, try e.streams(), try e.spare(), pair, shat, mid, delta, .{ .i = @intCast(p) } });
+                    e.cur = 1 - e.cur;
+                    const cp = try Seg.coefs(e, e.coef);
+                    try e.glue("loop_restore_pre", &.{ anchor_pre, cp[0] });
+                }
+                e.pass = @intCast(p);
+                const lora_on = p >= 1 or l.control;
+                const core_layers = layers[l.core_start..l.core_end];
+                for (core_layers, 0..) |L, j| {
+                    const nx = if (j + 1 < core_layers.len) core_layers[j + 1] else if (p + 1 < l.cfg.depth) layers[l.core_start] else layers[l.core_end];
+                    try s.layer(L, l.core_start == 0 and p == 0 and j == 0, lora_on, nx);
+                }
+                if (l.cfg.omega != 0.0) {
+                    if (l.cfg.cd_ref == .first and p == 0)
+                        try e.glue("loop_save_s", &.{ try e.streams(), try e.buf("w.loop.s_first", .{}, .bf16, &.{ n, hcD }) });
+                    if (l.cfg.cd_ref == .prev and p + 2 == l.cfg.depth)
+                        try e.glue("loop_save_s", &.{ try e.streams(), try e.buf("w.loop.s_prev", .{}, .bf16, &.{ n, hcD }) });
+                }
+            }
+            e.pass = 0;
+            if (l.cfg.omega != 0.0) {
+                const ref = if (l.cfg.cd_ref == .first)
+                    try e.buf("w.loop.s_first", .{}, .bf16, &.{ n, hcD })
+                else
+                    try e.buf("w.loop.s_prev", .{}, .bf16, &.{ n, hcD });
+                try e.glue("loop_cd", &.{ try e.streams(), ref, try e.spare() });
+                e.cur = 1 - e.cur;
+            }
+            const coda_lora = l.codaLoraActive();
+            const coda = layers[l.core_end..];
+            for (coda, 0..) |L, i| {
+                const nx = if (i + 1 < coda.len) coda[i + 1] else null;
+                try s.layer(L, false, coda_lora, nx);
             }
         }
         if (head) try s.final();

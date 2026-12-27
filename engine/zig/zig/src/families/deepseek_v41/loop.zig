@@ -462,6 +462,22 @@ pub const State = struct {
         }
     }
 
+    /// dst_f32 += lora_scale * ((x_f32 @ A) @ B) into contiguous fp32 (prefill shared expert's w2: f32 act).
+    pub fn applyLoraF32xF32(st: *const State, f: *fwd.Forward, x_f32: u64, x_ld: usize, dst_f32: u64, pair: Pair, rows: usize, mid: u64) !void {
+        const in_d: usize = pair.in_dim;
+        const out_d: usize = pair.out_dim;
+        const rnk: usize = pair.rank;
+        const r = f.runner;
+        var r0: usize = 0;
+        while (r0 < rows) : (r0 += tile_rows) {
+            const m = @min(tile_rows, rows - r0);
+            const xp = x_f32 + r0 * x_ld * 4;
+            const dp = dst_f32 + r0 * out_d * 4;
+            try st.blas.sgemm(r.stream.handle, r.scratch.?.ptr, xp, x_ld, pair.a, rnk, mid, rnk, m, rnk, in_d, 1.0, 0.0);
+            try st.blas.sgemm(r.stream.handle, r.scratch.?.ptr, mid, rnk, pair.b, out_d, dp, out_d, m, out_d, rnk, st.lora_scale, 1.0);
+        }
+    }
+
     pub fn applyWqAWkvLora(st: *const State, f: *fwd.Forward, li: usize, x: u64, qa: u64, ykv: u64, rows: usize, xf: u64, mid: u64, delta: u64) !void {
         const ll = st.layers[li] orelse return;
         const c = f.cfg;

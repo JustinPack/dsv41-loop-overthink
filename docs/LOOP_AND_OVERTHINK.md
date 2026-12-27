@@ -61,7 +61,9 @@ the `block.zig` / `forward.zig` emitter architecture. The remaining loop patches
 | `engine/zig/zig/src/families/deepseek_v41/loop.zig` | New: `State`, `EnvConfig`, entry/LoRA weight loading (TP-sharded), `applyEntry`, `applyLoopCd`, LoRA helpers |
 | `engine/zig/zig/kernels/cuda/deepseek_v41/glue.cu` | 9 loop kernels (`tf_dsv41_loop_*`) |
 | `engine/zig/zig/src/families/deepseek_v41/block.zig` | `Emitter.pass`, per-pass SWA ring roles, `window()` loop flow, LoRA hooks in `attention` |
+| `engine/zig/zig/src/families/deepseek_v41/block_prefill.zig` | per-pass SWA ring roles, `layer()` loop flow, LoRA hooks in `attention` and `moeRows` shared expert |
 | `engine/zig/zig/src/families/deepseek_v41/block_moe.zig` | `moe(e, L, lora_on)`, shared-expert unfused LoRA path |
+| `engine/zig/zig/src/families/deepseek_v41/dspark_emit.zig` | `moe.moe(e, L, false)`; DSpark taps preserved through loop core passes |
 | `engine/zig/zig/src/families/deepseek_v41/forward.zig` | `loop` field + `loopGlue` handlers |
 | `engine/zig/zig/src/families/deepseek_v41/kernels_ops.zig` | Loop kernel handles + launchers |
 | `engine/zig/zig/src/families/deepseek_v41/model.zig` | Open/deinit `loop.State`, set `f.loop` / `f.opts.loop` |
@@ -95,9 +97,15 @@ the `block.zig` / `forward.zig` emitter architecture. The remaining loop patches
 
 ### Notes / limitations
 
-- Ported for decode windows (`block.zig`); prefill (`block_prefill.zig`) and
-  DSpark (`dspark_emit.zig`) do not yet have loop hooks.
+- Decode windows (`block.zig`) and prefill (`block_prefill.zig`) are ported.
+  Prefill loop applies to `.whole` segments (not CED `.encoder`/`.decoder` or
+  multi-segment runs).
+- DSpark (`dspark_emit.zig`): the loop core passes preserve the DSpark taps via
+  `moe.mhc` / `s.site`; the DSpark block itself is outside the core/coda range
+  so it has no LoRA hooks.
 - `wo_b` LoRA accumulates into bf16 `L.part` (the fresh emitter's dtype) rather
   than the old f32 `rd.pa`.
+- Prefill `wo_a` LoRA uses the group-major `L.o` layout; `loop.zig`'s
+  `applyLoraF32xF32` handles the f32 shared-expert `act` input.
 - Per-pass SWA rings are persistent emitter roles; no snapshot/session changes
   were made (the fresh tree does not snapshot SWA rings in `keep`).

@@ -1080,16 +1080,18 @@ pub const Forward = struct {
             const rows: usize = @intCast(c.args[0].arg.t.shape[0]);
             return lp.applyLoopCd(f, final_h, ref_h, out_h, rows);
         }
-        if (std.mem.eql(u8, step, "loop_lora") or std.mem.eql(u8, step, "loop_lora_f32")) {
-            const x = try r.tensorAddr(c.args[0].arg.t);
+        if (std.mem.eql(u8, step, "loop_lora") or std.mem.eql(u8, step, "loop_lora_f32") or std.mem.eql(u8, step, "loop_lora_f32x")) {
+            const x_t = c.args[0].arg.t;
+            const x = try r.tensorAddr(x_t);
             const dst = try r.tensorAddr(c.args[1].arg.t);
             const xf = try r.tensorAddr(c.args[2].arg.t);
             const mid = try r.tensorAddr(c.args[3].arg.t);
-            const li: usize = @intCast(c.args[if (std.mem.eql(u8, step, "loop_lora")) 5 else 4].arg.i);
-            const kind: loop_mod.LoraKind = @enumFromInt(c.args[if (std.mem.eql(u8, step, "loop_lora")) 6 else 5].arg.i);
-            const rows: usize = @intCast(c.args[0].arg.t.shape[0]);
+            const bf16_dst = std.mem.eql(u8, step, "loop_lora");
+            const li: usize = @intCast(c.args[if (bf16_dst) 5 else 4].arg.i);
+            const kind: loop_mod.LoraKind = @enumFromInt(c.args[if (bf16_dst) 6 else 5].arg.i);
             const ll = lp.layers[li] orelse return;
-            if (std.mem.eql(u8, step, "loop_lora")) {
+            const rows: usize = if (kind == .wo_a and x_t.shape.len == 3) @intCast(x_t.shape[1]) else @intCast(x_t.shape[0]);
+            if (bf16_dst) {
                 const delta = try r.tensorAddr(c.args[4].arg.t);
                 switch (kind) {
                     .wq_a => if (ll.wq_a) |p| try lp.applyLoraBf16(f, x, f.cfg.hidden, dst, f.cfg.q_lora, p, rows, xf, mid, delta),
@@ -1099,11 +1101,21 @@ pub const Forward = struct {
                         const groups = ll.wo_a_groups;
                         const heads_local = f.cfg.heads / f.comm.world();
                         const gk = heads_local * f.cfg.head_dim / groups;
-                        const o_ld = heads_local * f.cfg.head_dim;
                         const u_ld = groups * f.cfg.o_lora;
-                        for (0..groups) |gi| {
-                            const p = ll.wo_a[gi] orelse continue;
-                            try lp.applyLoraBf16(f, x + gi * gk * 2, o_ld, dst + gi * f.cfg.o_lora * 2, u_ld, p, rows, xf, mid, delta);
+                        if (x_t.shape.len == 3) {
+                            // prefill: group-major L.o [groups, n, gk], L.z [n, groups*o_lora]
+                            const x_ld: usize = @intCast(x_t.shape[2]);
+                            for (0..groups) |gi| {
+                                const p = ll.wo_a[gi] orelse continue;
+                                try lp.applyLoraBf16(f, x + gi * rows * x_ld * 2, x_ld, dst + gi * f.cfg.o_lora * 2, u_ld, p, rows, xf, mid, delta);
+                            }
+                        } else {
+                            // decode: row-major L.o [n, H*hd], L.oa [n, g*o_lora]
+                            const o_ld = heads_local * f.cfg.head_dim;
+                            for (0..groups) |gi| {
+                                const p = ll.wo_a[gi] orelse continue;
+                                try lp.applyLoraBf16(f, x + gi * gk * 2, o_ld, dst + gi * f.cfg.o_lora * 2, u_ld, p, rows, xf, mid, delta);
+                            }
                         }
                     },
                     .wo_b => if (ll.wo_b) |p| try lp.applyLoraBf16(f, x, p.in_dim, dst, f.cfg.hidden, p, rows, xf, mid, delta),
@@ -1111,8 +1123,15 @@ pub const Forward = struct {
                     .w3 => if (ll.w3) |p| try lp.applyLoraBf16(f, x, f.cfg.hidden, dst, p.out_dim, p, rows, xf, mid, delta),
                     .w2 => if (ll.w2) |p| try lp.applyLoraBf16(f, x, p.in_dim, dst, f.cfg.hidden, p, rows, xf, mid, delta),
                 }
+            } else if (std.mem.eql(u8, step, "loop_lora_f32")) {
+                switch (kind) {
+                    .w1 => if (ll.w1) |p| try lp.applyLoraF32Accum(f, x, f.cfg.hidden, dst, p, rows, xf, mid),
+                    .w3 => if (ll.w3) |p| try lp.applyLoraF32Accum(f, x, f.cfg.hidden, dst, p, rows, xf, mid),
+                    .w2 => if (ll.w2) |p| try lp.applyLoraF32Accum(f, x, p.in_dim, dst, p, rows, xf, mid),
+                    else => {},
+                }
             } else {
-                if (kind == .w2) if (ll.w2) |p| try lp.applyLoraF32Accum(f, x, p.in_dim, dst, p, rows, xf, mid);
+                if (kind == .w2) if (ll.w2) |p| try lp.applyLoraF32xF32(f, x, p.in_dim, dst, p, rows, mid);
             }
             return;
         }
