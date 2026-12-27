@@ -205,12 +205,14 @@ pub const State = struct {
             };
         }
 
-        try st.loadAdapterPart(io, d, ha, dir, "core", st.core_start, st.core_end, c, rank, world);
-        try st.loadAdapterPart(io, d, ha, dir, "coda", st.core_end, c.layers, c, rank, world);
+        const core_layers = try resolveLayers(ha, obj, "core", st.core_start, st.core_end);
+        const coda_layers = try resolveLayers(ha, obj, "coda", st.core_end, c.layers);
+        const core_cnt = try st.loadAdapterPart(io, d, ha, dir, "core", core_layers, c, rank, world);
+        const coda_cnt = try st.loadAdapterPart(io, d, ha, dir, "coda", coda_layers, c, rank, world);
 
         std.log.scoped(.dsv41).info(
-            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) scale={d:.2} omega={d:.3} ref={s} zero={} adapter={d:.1} MiB)",
-            .{ rank, world, dir, cfg.depth, st.core_start, st.core_end, st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
+            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) core_lora={d} coda_lora={d} scale={d:.2} omega={d:.3} ref={s} zero={} adapter={d:.1} MiB)",
+            .{ rank, world, dir, cfg.depth, st.core_start, st.core_end, core_cnt, coda_cnt, st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
         );
         return st;
     }
@@ -270,12 +272,11 @@ pub const State = struct {
         ha: std.mem.Allocator,
         dir: []const u8,
         part: []const u8,
-        l_start: usize,
-        l_end: usize,
+        layers: []const usize,
         c: *const Config,
         rank: usize,
         world: usize,
-    ) !void {
+    ) !usize {
         const path = try std.fs.path.join(ha, &.{ dir, part, "adapter.safetensors" });
         var f = try core.safetensors.File.open(st.gpa, io, path);
         defer f.close(io);
@@ -293,7 +294,8 @@ pub const State = struct {
 
         var ka: [160]u8 = undefined;
         var kb: [160]u8 = undefined;
-        for (l_start..l_end) |li| {
+        var loaded: usize = 0;
+        for (layers) |li| {
             var ll: LayerLora = .{ .wo_a_groups = @intCast(wo_a_g_local) };
             {
                 const ta = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.attn.linears.wq_a.lora_a", .{li})) orelse return error.MissingLoopTensor;
@@ -381,7 +383,9 @@ pub const State = struct {
                 };
             }
             st.layers[li] = ll;
+            loaded += 1;
         }
+        return loaded;
     }
 
     pub fn entryForPass(st: *const State, pass: usize) EntryWeights {
@@ -395,6 +399,14 @@ pub const State = struct {
 
     pub fn codaLoraActive(st: *const State) bool {
         return st.cfg.depth > 1 or st.control;
+    }
+
+    pub fn hasLayerLora(st: *const State, li: usize) bool {
+        return li < max_layers and st.layers[li] != null;
+    }
+
+    pub fn codaLoraActiveForLayer(st: *const State, li: usize) bool {
+        return st.codaLoraActive() and st.hasLayerLora(li);
     }
 
     /// WorkspaceEntry: out_h = entry(anchor_h, s_curr) over `rows` tokens (bf16 [rows, hc, D]).
@@ -525,6 +537,42 @@ pub const State = struct {
         };
     }
 };
+
+/// Resolves the adapted layer IDs for `part` ("core" or "coda") from `loop.json`
+/// `adapters.<part>.layers`, falling back to `loop.json` `coda` (for coda) or `[l_start, l_end)`.
+fn resolveLayers(ha: std.mem.Allocator, obj: std.json.ObjectMap, part: []const u8, l_start: usize, l_end: usize) ![]const usize {
+    if (obj.get("adapters")) |ad_v| {
+        if (ad_v == .object) {
+            if (ad_v.object.get(part)) |part_v| {
+                if (part_v == .object) {
+                    if (part_v.object.get("layers")) |arr_v| {
+                        if (arr_v == .array) return validateLayerList(ha, arr_v.array.items, l_start, l_end);
+                    }
+                }
+            }
+        }
+    }
+    if (std.mem.eql(u8, part, "coda")) {
+        if (obj.get("coda")) |arr_v| {
+            if (arr_v == .array) return validateLayerList(ha, arr_v.array.items, l_start, l_end);
+        }
+    }
+    const out = try ha.alloc(usize, l_end - l_start);
+    for (0..out.len) |i| out[i] = l_start + i;
+    return out;
+}
+
+fn validateLayerList(ha: std.mem.Allocator, items: []const std.json.Value, l_start: usize, l_end: usize) ![]const usize {
+    const out = try ha.alloc(usize, items.len);
+    for (items, 0..) |it, idx| {
+        if (it != .integer or it.integer < 0) return error.BadLoopConfig;
+        const li: usize = @intCast(it.integer);
+        if (li < l_start or li >= l_end) return error.LoopShapeMismatch;
+        if (idx > 0 and li <= out[idx - 1]) return error.BadLoopConfig;
+        out[idx] = li;
+    }
+    return out;
+}
 
 fn isAllZeroF32(bytes: []const u8) bool {
     for (bytes) |b| if (b != 0) return false;

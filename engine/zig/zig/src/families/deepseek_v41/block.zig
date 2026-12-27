@@ -1277,11 +1277,10 @@ pub const Emitter = struct {
                 e.cur = 1 - e.cur;
             }
             // coda [core_end, layers.len) with coda LoRA
-            const coda_lora = l.codaLoraActive();
             const coda = layers[l.core_end..];
             for (coda, 0..) |L, i| {
                 const nx = if (i + 1 < coda.len) coda[i + 1] else null;
-                try e.layer(L, false, coda_lora, nx);
+                try e.layer(L, false, l.codaLoraActiveForLayer(L), nx);
             }
         }
         if (head) try moe.finish(e);

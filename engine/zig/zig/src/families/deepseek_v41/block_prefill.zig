@@ -1439,11 +1439,10 @@ const Seg = struct {
                 try e.glue("loop_cd", &.{ try e.streams(), ref, try e.spare() });
                 e.cur = 1 - e.cur;
             }
-            const coda_lora = l.codaLoraActive();
             const coda = layers[l.core_end..];
             for (coda, 0..) |L, i| {
                 const nx = if (i + 1 < coda.len) coda[i + 1] else null;
-                try s.layer(L, false, coda_lora, nx);
+                try s.layer(L, false, l.codaLoraActiveForLayer(L), nx);
             }
         }
         if (head) try s.final();

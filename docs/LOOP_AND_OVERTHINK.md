@@ -58,7 +58,7 @@ the `block.zig` / `forward.zig` emitter architecture. The remaining loop patches
 
 | File | Change |
 |---|---|
-| `engine/zig/zig/src/families/deepseek_v41/loop.zig` | New: `State`, `EnvConfig`, entry/LoRA weight loading (TP-sharded), `applyEntry`, `applyLoopCd`, LoRA helpers |
+| `engine/zig/zig/src/families/deepseek_v41/loop.zig` | New: `State`, `EnvConfig`, entry/LoRA weight loading (TP-sharded, subset coda layers), `applyEntry`, `applyLoopCd`, LoRA helpers |
 | `engine/zig/zig/kernels/cuda/deepseek_v41/glue.cu` | 9 loop kernels (`tf_dsv41_loop_*`) |
 | `engine/zig/zig/src/families/deepseek_v41/block.zig` | `Emitter.pass`, per-pass SWA ring roles, `window()` loop flow, LoRA hooks in `attention` |
 | `engine/zig/zig/src/families/deepseek_v41/block_prefill.zig` | per-pass SWA ring roles, `layer()` loop flow, LoRA hooks in `attention` and `moeRows` shared expert |
@@ -78,7 +78,8 @@ the `block.zig` / `forward.zig` emitter architecture. The remaining loop patches
 4. Pass > 0 applies the entry adapter (`WorkspaceEntry`) and restores `anchor_pre`.
 5. LoRA hooks apply on core layers for pass >= 1 and on coda layers.
 6. LoopCD-Hidden applies before coda when `omega != 0`.
-7. Coda layers `[core_end, layers)` run with coda LoRA.
+7. Coda layers `[core_end, layers)` run with coda LoRA on the layers the adapter actually covers
+   (`loop.json` `coda` / `adapters.coda.layers`, e.g. `[36, 37]` for v41-000060, `[36..39]` for r5a).
 
 ### Runtime switches
 
@@ -109,3 +110,6 @@ the `block.zig` / `forward.zig` emitter architecture. The remaining loop patches
   `applyLoraF32xF32` handles the f32 shared-expert `act` input.
 - Per-pass SWA rings are persistent emitter roles; no snapshot/session changes
   were made (the fresh tree does not snapshot SWA rings in `keep`).
+- Coda LoRA layers are resolved from the manifest (`loop.json` `coda` or
+  `adapters.coda.layers`), so v41-000060's subset coda `[36, 37]` loads without
+  requiring L38/L39 tensors; `codaLoraActiveForLayer` gates the hooks per layer.
